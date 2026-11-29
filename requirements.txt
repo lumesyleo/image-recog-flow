@@ -1,0 +1,3 @@
+# v2 只依赖 Pillow：界面与 HTTP 全在 velluwork 里，框架本身只用标准库。
+# （v1 还要 nicegui 和 httpx，现在都不需要了）
+Pillow>=10.0.0
