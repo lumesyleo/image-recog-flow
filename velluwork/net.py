@@ -1,8 +1,8 @@
-"""调本地 HTTP 服务：POST JSON（可取消）、GET、探活。只用标准库。
+"""调 HTTP 服务：POST JSON（可取消）、GET、探活。只用标准库。
 
-为什么单独拎出来：本地模型服务（llama.cpp / Ollama / vLLM / LM Studio）都是
-「OpenAI 兼容 + 127.0.0.1 + 可能很慢」这三件事的组合，于是每个项目都要重写一遍
-重试、超时、以及最难的那一项——**取消**。
+为什么单独拎出来：模型服务（本地 llama.cpp / Ollama / vLLM / LM Studio，或远程
+OpenAI / Anthropic / Gemini）都是「JSON 进出 + 可能很慢 + 要鉴权头」的组合，
+于是每个项目都要重写一遍重试、超时、以及最难的那一项——**取消**。
 
 取消之所以难：`urlopen(...).read()` 一旦卡住，只能等超时。所以这里的做法是把请求
 放到工作线程，主线程按 0.2 秒切片等它，并盯着取消标志；一取消就把响应对象关掉，
@@ -34,12 +34,16 @@ class HttpError(RuntimeError):
         self.body = body
 
 
-def _open(url: str, data: bytes | None, timeout: float):
-    req = urllib.request.Request(url, data=data, headers={
+def _open(url: str, data: bytes | None, timeout: float, headers: dict | None = None):
+    base = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": UA,
-    })
+    }
+    # 调用方给的头覆盖默认值：Anthropic 的 x-api-key、远程服务的 Authorization 都走这里。
+    if headers:
+        base.update({str(k): str(v) for k, v in headers.items() if v is not None})
+    req = urllib.request.Request(url, data=data, headers=base)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -52,12 +56,14 @@ def _sleep(seconds: float, cancel) -> None:
 
 
 def post_json(url: str, payload: dict, timeout: float = 60, retries: int = 3,
-              cancel=None, on_retry=None) -> dict:
+              cancel=None, on_retry=None, headers: dict | None = None) -> dict:
     """POST 一个 JSON，返回解析后的 dict。
 
     - `cancel`：threading.Event。置位后在 0.2 秒内抛 Aborted 并断开连接。
     - `retries`：总尝试次数（1 = 不重试）。4xx 不重试（参数错，重试也一样）。
     - `on_retry(第几次, 异常)`：每次重试前回调，用来往日志里写一行。
+    - `headers`：附加请求头，覆盖默认的 Content-Type / Accept / User-Agent。
+      远程 API 的鉴权头（Authorization、x-api-key）从这里传。
     """
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     attempts = max(1, int(retries or 1))
@@ -72,7 +78,7 @@ def post_json(url: str, payload: dict, timeout: float = 60, retries: int = 3,
 
         def worker() -> None:
             try:
-                with _open(url, body, timeout) as resp:
+                with _open(url, body, timeout, headers) as resp:
                     holder["resp"] = resp
                     box["raw"] = resp.read()
             except BaseException as exc:  # noqa: BLE001 —— 交给主线程判断
@@ -144,10 +150,10 @@ def base_url(url: str) -> str:
     return url
 
 
-def get_json(url: str, timeout: float = 5) -> dict | None:
+def get_json(url: str, timeout: float = 5, headers: dict | None = None) -> dict | None:
     """GET 一个 JSON。失败返回 None（探活用，不抛异常）。"""
     try:
-        with _open(url, None, timeout) as resp:
+        with _open(url, None, timeout, headers) as resp:
             raw = resp.read()
         data = json.loads(raw.decode("utf-8", "replace"))
         return data if isinstance(data, dict) else None
@@ -155,14 +161,14 @@ def get_json(url: str, timeout: float = 5) -> dict | None:
         return None
 
 
-def probe(url: str, timeout: float = 3) -> tuple[bool, str]:
+def probe(url: str, timeout: float = 3, headers: dict | None = None) -> tuple[bool, str]:
     """探活：能不能连上。返回 (通不通, 一句人话)。
 
     注意 4xx 也算「通」——服务在跑，只是这个路径不存在。探活关心的是「有没有人应答」，
     不是「这个接口对不对」，否则 401 的 Ollama 会被误报成「没启动」。
     """
     try:
-        with _open(url, None, timeout) as resp:
+        with _open(url, None, timeout, headers) as resp:
             return True, f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
         return True, f"HTTP {exc.code}（服务可达）"

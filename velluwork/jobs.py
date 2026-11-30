@@ -151,12 +151,15 @@ class Jobs:
             self._interrupted = None
         log.info("任务开始 [%s] %s", job.id, title)
         self._sync(job)
-        self._worker = threading.Thread(target=self._run, args=(job, fn), daemon=True,
-                                        name=f"job-{kind}-{job.id}")
-        self._worker.start()
+        worker = threading.Thread(target=self._run, args=(job, fn), daemon=True,
+                                  name=f"job-{kind}-{job.id}")
+        self._worker = worker
+        worker.start()
         # 线程刚起来就有人按「强制停止」的话，_run 里那行赋值可能还没跑到。
         # 这里先按 Thread.ident 补上，强停不会因为抢跑而失效。
-        self._ident = self._worker.ident
+        # 注意别用 self._worker：极快的作业可能已经跑完，_finish 把它清成 None 了。
+        if self.running() is not None:
+            self._ident = worker.ident
         return job
 
     def _run(self, job: Job, fn) -> None:
@@ -218,9 +221,12 @@ class Jobs:
         if job is None:
             self.studio.view.set_job({})
             return
+        # started / finished 也带上：前端的作业控制条要显示「已用多久」，
+        # 那是本地按秒算的，起点得由服务端给。
         self.studio.view.set_job({
             "id": job.id, "kind": job.kind, "title": job.title,
             "running": job.status == "running", "status": job.status,
+            "started": job.started, "finished": job.finished,
         })
 
     def _make_emit(self, job: Job):
@@ -249,7 +255,8 @@ class Jobs:
                         }
                         snap = dict(job.progress)
                     view.set_job({"id": job.id, "kind": job.kind, "title": job.title,
-                                  "running": job.status == "running", "status": job.status})
+                                  "running": job.status == "running", "status": job.status,
+                                  "started": job.started, "finished": job.finished})
                     view.bump()
                     _ = snap
                 elif kind == "stage":

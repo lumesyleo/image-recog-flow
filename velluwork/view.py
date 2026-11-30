@@ -19,9 +19,14 @@ from collections import OrderedDict, deque
 class View:
     LOG_CAP = 1500
 
-    def __init__(self, app: dict | None = None) -> None:
+    def __init__(self, app: dict | None = None, pages: list | None = None) -> None:
         self.rev = 1
         self.app: dict = app or {}
+        # 导航定义：[{"id","label","icon","group","disabled"}]。为空表示单页，界面跟以前一样。
+        self.pages: list = list(pages or [])
+        # 作业控制条：{"page","start":{"id","label","icon","from"},"hint"}。
+        # 停止 / 强制停止由前端直接打 /api/control，只有「开始」需要宿主指定任务。
+        self.jobbar: dict = {}
         self._panels: "OrderedDict[str, object]" = OrderedDict()
         self._job: dict = {}
         self._lock = threading.RLock()
@@ -74,6 +79,11 @@ class View:
 
     def get_panel(self, pid: str):
         return self._panels.get(pid)
+
+    def panels(self) -> list:
+        """面板清单（按加入顺序）。宿主要遍历所有面板时用这个。"""
+        with self._lock:
+            return list(self._panels.values())
 
     def drop_panel(self, pid: str) -> None:
         with self._lock:
@@ -141,4 +151,5 @@ class View:
                 built = p.build()
                 if built:
                     panels.append(built)
-            return {"app": self.app, "panels": panels, "job": self._job}
+            return {"app": self.app, "panels": panels, "job": self._job,
+                    "pages": self.pages, "jobbar": self.jobbar}

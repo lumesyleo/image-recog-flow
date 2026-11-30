@@ -5,7 +5,12 @@
  *   2. 把用户操作换成 POST /api/run {kind, id, params}
  *   3. 按游标拉日志、按版本号增量重绘
  *
- * 之所以不引入框架：这七种块加起来不到 600 行，而一个构建链会把这个"拖进项目就能跑"
+ * 布局：左侧纵向导航 + 右侧内容区。
+ *   导航项（page）由宿主定义，面板用 page= 挂到某一页下；page="*" 的横幅横跨所有页。
+ *   每一页在 DOM 里都有一块自己的 .pane，切换只是显示/隐藏——不摘 DOM，
+ *   摘了用户在别的页填了一半的内容就没了，跨页取值（开始按钮要读别的页的表单）也会读不到。
+ *
+ * 之所以不引入框架：这些加起来不到 700 行，而一个构建链会把这个"拖进项目就能跑"
  * 的东西变成"先装 node_modules 再跑"。面板按 JSON 指纹比对，没变就不动 DOM。
  */
 
@@ -21,14 +26,18 @@ const S = {
   timers: new Set(),
   busy: false,
   booted: false,
-  // 连接状态：页首屏之后才断的话，界面上原本什么都不会变（数据不再更新而已），
-  // 用户只会觉得「程序卡住了」。所以失败要有明确的横幅，恢复也要说一声。
+  // 当前导航项。导航既是工作流的入口，也是「设置」这类低频内容的容器。
+  // 记在 localStorage，刷新后还在原来那页。
+  page: null,
+  pages: [],
   conn: { down: false, since: 0, fails: 0 },
 };
 
-const panelState = new Map(); // id -> { hash, fields: {key: {...}}, root }
+const panelState = new Map();  // 面板 id -> { hash, fields: {key: {...}}, root }
+const panes = new Map();       // 导航项 id -> { root, bar, top, rail, main, bottom, cols }
 let logEl = null;
 let bootEl;
+let contentEl, navEl, topEl, sideEl, scrimEl, footEl;
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -148,10 +157,9 @@ async function loop() {
       S.v = null;
       S.logSeq = 0;
       panelState.clear();
-      document.getElementById("rail").innerHTML = "";
-      document.getElementById("main").innerHTML = "";
-      document.getElementById("fullTop").innerHTML = "";
-      document.getElementById("fullBottom").innerHTML = "";
+      for (const [, pz] of panes) pz.root.remove();
+      panes.clear();
+      contentEl.innerHTML = "";
       if (logEl) logEl.innerHTML = "";
     }
     if (d.view) {
@@ -183,53 +191,308 @@ async function loop() {
   scheduleLoop(delay);
 }
 
-/* ------------------------------------------------------------------ 顶栏 */
+/* ------------------------------------------------------------------ 顶栏 / 品牌 */
+
+function renderBrand(app) {
+  const mark = document.getElementById("brandMark");
+  const title = document.getElementById("brandTitle");
+  const sub = document.getElementById("brandSub");
+  if (mark) mark.innerHTML = iconHtml(app.icon || "bi-grid-1x2");
+  if (title) title.textContent = app.name || "Studio";
+  if (sub) sub.textContent = app.subtitle || "";
+}
 
 function renderTopbar(app) {
-  const bar = document.getElementById("topbar");
+  const bar = topEl;
+  if (!bar) return;
+  const cur = currentPage();
   const badges = (app.badges || []).map((b) => {
     const cls = ["pill", b.tone || "", b.mono ? "mono" : ""].join(" ").trim();
     const ic = b.icon ? iconHtml(b.icon) : "";
-    return `<span class="${cls}">${ic}${esc(b.text)}</span>`;
+    return `<span class="${cls}">${ic}<span class="pill-text">${esc(b.text)}</span></span>`;
   }).join("");
+  // 顶栏的全局保存：设置拆成好几页以后，「保存」不能只长在某一页上。
+  // 有未保存的改动时它变主色，用户一眼看得见还有东西没存。
+  const save = app.save || null;
+  const dirty = dirtyPages().size > 0;
+  const saveHtml = save
+    ? `<button type="button" class="btn ${dirty ? "primary" : "outline"} sm top-save" id="topSave"`
+      + ` title="${dirty ? "有未保存的改动，点击保存全部设置" : "把所有设置一次存下来"}">`
+      + `${iconHtml(save.icon || "bi-check2")}`
+      + `<span class="top-save-text">${esc(save.label || "保存设置")}</span></button>`
+    : "";
   const html = `
-    <div class="brand">
-      <div class="brand-mark">${iconHtml(app.icon || "bi-grid-1x2")}</div>
-      <div class="brand-text">
-        <div class="brand-title">${esc(app.name || "Studio")}</div>
-        <div class="brand-sub">${esc(app.subtitle || "")}</div>
-      </div>
+    <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="打开导航"
+            aria-controls="sidebar" aria-expanded="false">${iconHtml("bi-list")}</button>
+    <div class="top-title">
+      <div class="top-title-main">${esc(cur ? (cur.label || cur.id) : (app.name || "Studio"))}</div>
+      <div class="top-title-sub">${esc(app.subtitle || "")}</div>
     </div>
+    ${saveHtml}
     <div class="badges">${badges}</div>`;
   if (bar.dataset.sig !== html) {
     bar.dataset.sig = html;
     bar.innerHTML = html;
+    const btn = bar.querySelector("#menuBtn");
+    if (btn) btn.onclick = () => setDrawer(!sideEl.classList.contains("is-open"));
+    const sv = bar.querySelector("#topSave");
+    if (sv && save) sv.onclick = () => saveSettings({ id: save.id, scope: "all" }, "*", sv);
   }
   if (app.name && document.title !== app.name) document.title = app.name;
 }
 
+/* 侧栏底部：版本号 + 任务状态。任务在跑的时候，导航旁边就得有个提示，
+   否则用户切到别的页就不知道后台还在跑。 */
+function renderSideFoot(app) {
+  if (!footEl) return;
+  const job = (S.view && S.view.job) || {};
+  const bits = [];
+  if (job.running) {
+    bits.push(`<span class="foot-run">${iconHtml("bi-arrow-repeat")}任务运行中</span>`);
+  }
+  if (app.version) bits.push(`<span class="foot-ver">v${esc(app.version)}</span>`);
+  const html = bits.join("");
+  if (footEl.dataset.sig !== html) {
+    footEl.dataset.sig = html;
+    footEl.innerHTML = html;
+  }
+}
+
+/* ------------------------------------------------------------------ 导航 */
+
+/* 导航项：宿主给的一串 {id,label,icon,group?,disabled?}。
+   宿主没给就补一个「工作台」，这样单页的老宿主也能用同一套外壳。 */
+function syncPages(view) {
+  let pages = (view.pages || []).filter((p) => p && p.id);
+  if (!pages.length) pages = [{ id: "home", label: "工作台", icon: "bi-house" }];
+  S.pages = pages;
+  const ids = pages.map((p) => p.id);
+  if (!S.page || !ids.includes(S.page)) {
+    let remembered = "";
+    try { remembered = localStorage.getItem("velluwork.page") || ""; } catch (e) { /* 忽略 */ }
+    S.page = ids.includes(remembered) ? remembered : ids[0];
+  }
+}
+
+function currentPage() {
+  const pages = S.pages || [];
+  if (!pages.length) return null;
+  return pages.find((p) => p.id === S.page) || pages[0];
+}
+
+/* 面板归属：空 = 第一页；"*" = 横跨所有页（横幅）。 */
+function pageOf(p) {
+  if (p.page === "*") return "*";
+  const pages = S.pages || [];
+  return p.page || (pages.length ? pages[0].id : "");
+}
+
+/* 一页默认只有一列：卡片按宿主给的顺序从上往下排，不再分「左栏 / 主区」两列。
+   两列会把内容挤成窄条（手机上更明显），一类的卡片各自占一页反而清爽。
+   确实需要并排的宿主可以在导航项上写 "split": true，旧的两列布局照旧。 */
+function pageSplit(pageId) {
+  const page = (S.pages || []).find((p) => p.id === pageId);
+  return !!(page && page.split);
+}
+
+function renderNav(pages) {
+  const nav = navEl;
+  if (!nav) return;
+  const cur = currentPage();
+  const dirty = dirtyPages();
+  let html = "";
+  let group = null;
+  for (const p of pages) {
+    const g = p.group || "";
+    if (g !== group) {
+      if (g) html += `<div class="nav-group">${esc(g)}</div>`;
+      group = g;
+    }
+    const on = cur && p.id === cur.id;
+    const dis = p.disabled ? " is-disabled" : "";
+    const badge = p.badge ? `<span class="nav-badge">${esc(p.badge)}</span>` : "";
+    const tag = p.disabled ? `<span class="nav-tag">未启用</span>` : "";
+    // 这一页有改过没存的东西 → 挂个小点。用户切走之前能看见还欠着一次保存。
+    const dot = dirty.has(p.id) ? `<span class="nav-dot" title="有未保存的改动"></span>` : "";
+    html += `<button type="button" class="nav-item${on ? " is-on" : ""}${dis}" data-nav="${esc(p.id)}"`
+      + `${on ? ' aria-current="page"' : ""}>`
+      + `${p.icon ? iconHtml(p.icon) : ""}<span class="nav-label">${esc(p.label || p.id)}</span>`
+      + `${dot}${badge}${tag}</button>`;
+  }
+  if (nav.dataset.sig !== html) {
+    nav.dataset.sig = html;
+    nav.innerHTML = html;
+    for (const b of nav.querySelectorAll(".nav-item")) {
+      b.onclick = () => selectPage(b.dataset.nav);
+    }
+  }
+}
+
+/* 哪些页有未保存的改动。依据是面板状态里的 dirty 标记——
+   用户动过输入框就标上，存完（clearDirty）再清掉。 */
+function dirtyPages() {
+  const out = new Set();
+  for (const [, st] of panelState) {
+    if (st && st.dirty && st.page && st.page !== "*") out.add(st.page);
+  }
+  return out;
+}
+
+/* 用户动过这块表单 → 记成「未保存」：导航项挂个小点，顶栏的保存按钮变主色。
+   只有设置表算——临时表单（补录模型那种）的值靠它自己的按钮提交，
+   不该让人以为还欠一次「保存设置」。 */
+function markDirty(p, st) {
+  if (!st || st.dirty) return;
+  if (!isSettingsPanel(p)) return;
+  st.dirty = true;
+  renderNav(S.pages);
+  renderTopbar((S.view && S.view.app) || {});
+}
+
+/* 存完了：把这几块表单的「未保存」标记清掉。 */
+function clearDirty(ids) {
+  const list = !ids ? [] : (ids === "*" || (Array.isArray(ids) && ids.includes("*"))
+    ? formPanelIds() : (Array.isArray(ids) ? ids : [ids]));
+  for (const id of list) {
+    const st = panelState.get(id);
+    if (st) st.dirty = false;
+  }
+  renderNav(S.pages);
+  renderTopbar((S.view && S.view.app) || {});
+}
+
+function selectPage(id) {
+  if (!id || id === S.page) { closeDrawer(); return; }
+  S.page = id;
+  try { localStorage.setItem("velluwork.page", id); } catch (e) { /* 忽略 */ }
+  applyPageVisibility();
+  renderNav(S.pages);
+  renderTopbar((S.view && S.view.app) || {});
+  closeDrawer();
+  window.scrollTo({ top: 0, behavior: "auto" });
+}
+
+/* 抽屉（移动端）：导航默认收在屏幕外，菜单键拉出来。 */
+function setDrawer(open) {
+  if (!sideEl) return;
+  sideEl.classList.toggle("is-open", open);
+  if (scrimEl) scrimEl.hidden = !open;
+  document.body.style.overflow = open ? "hidden" : "";
+  const btn = topEl && topEl.querySelector("#menuBtn");
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function closeDrawer() {
+  if (sideEl && sideEl.classList.contains("is-open")) setDrawer(false);
+}
+
 /* ------------------------------------------------------------------ 面板调度 */
+
+/* 一页一块 .pane：横幅区 + 左右两列 + 底部整宽区。
+   页签切换时**不从 DOM 里摘**，只加一个 off 类：
+   摘掉的话，用户在设置页填了一半切回工作页，内容就没了；跨面板取值
+   （开始按钮要读别的表单的值）也会读不到——那才是真 bug。 */
+function paneFor(pageId) {
+  let pz = panes.get(pageId);
+  if (pz) return pz;
+  const root = el("section", "pane");
+  root.dataset.page = pageId;
+  const bar = el("div", "pane-bar");
+  const top = el("div", "pane-top");
+  const cols = el("div", "pane-cols");
+  const rail = el("div", "pane-rail");
+  const main = el("div", "pane-main");
+  cols.appendChild(rail);
+  cols.appendChild(main);
+  const bottom = el("div", "pane-bottom");
+  root.appendChild(bar);
+  root.appendChild(top);
+  root.appendChild(cols);
+  root.appendChild(bottom);
+  contentEl.appendChild(root);
+  pz = { root, bar, top, cols, rail, main, bottom };
+  panes.set(pageId, pz);
+  return pz;
+}
+function refreshPaneColumns(pz) {
+  const hasRail = pz.rail.childElementCount > 0;
+  const hasMain = pz.main.childElementCount > 0;
+  const split = pz.cols.classList.contains("split");
+  if (!split) {
+    // 单列：左栏那一块不参与排版，面板都在主列里按顺序排
+    pz.rail.innerHTML = "";
+    pz.cols.classList.remove("only-rail", "only-main");
+    pz.cols.classList.toggle("empty", !hasMain);
+    return;
+  }
+  pz.cols.classList.toggle("only-rail", hasRail && !hasMain);
+  pz.cols.classList.toggle("only-main", !hasRail && hasMain);
+  pz.cols.classList.toggle("empty", !hasRail && !hasMain);
+}
+
+/* 空页：给一块说明卡片，别让用户以为页面坏了。 */
+function updatePaneEmpty(pz, pageId) {
+  const page = (S.pages || []).find((p) => p.id === pageId);
+  const hasAny = pz.top.childElementCount || pz.rail.childElementCount
+    || pz.main.childElementCount || pz.bottom.childElementCount;
+  let box = pz.root.querySelector(".pane-empty");
+  if (hasAny) {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = el("div", "pane-empty");
+    pz.root.appendChild(box);
+  }
+  const off = !!(page && page.disabled);
+  const text = (page && page.empty)
+    || (off ? "这一项先留着：设置项已经按分类拆到上面的导航里了，功能以后再开。"
+            : "这一页暂时没有内容。");
+  box.innerHTML = iconHtml(off ? "bi-tools" : "bi-inbox")
+    + `<div class="pe-title">${esc((page && page.label) || "这一页")}${off ? " · 暂未启用" : " · 暂无内容"}</div>`
+    + `<div class="pe-text">${esc(text)}</div>`;
+}
+
+function applyPageVisibility() {
+  const cur = currentPage();
+  const curId = cur ? cur.id : "";
+  for (const [id, pz] of panes) {
+    pz.root.classList.toggle("off", id !== curId);
+  }
+  for (const [id, pz] of panes) updatePaneEmpty(pz, id);
+}
 
 function render(view) {
   S.view = view;
+  syncPages(view);
+  renderBrand(view.app || {});
   renderTopbar(view.app || {});
-  const buckets = {
-    "full-top": document.getElementById("fullTop"),
-    left: document.getElementById("rail"),
-    main: document.getElementById("main"),
-    full: document.getElementById("fullBottom"),
-  };
-  const cols = document.getElementById("cols");
-  const panels = view.panels || [];
-  const twoCol = panels.some((p) => p.col === "left" || p.col === "main");
-  cols.hidden = !twoCol;
+  renderNav(S.pages);
+  // 每一页都先建好：作业控制条可能落在没有面板的页上
+  for (const p of S.pages) {
+    const pz = paneFor(p.id);
+    pz.cols.classList.toggle("split", !!p.split);
+  }
 
+  const globalTop = el("div", "pane-top");
+  const panels = view.panels || [];
   const seen = new Set();
+
   for (const p of panels) {
     seen.add(p.id);
-    const container = buckets[p.col] || (twoCol ? buckets.main : buckets.full);
+    const owner = pageOf(p);
+    const pz = paneFor(owner === "*" ? (currentPage() || { id: "home" }).id : owner);
+    const container = owner === "*"
+      ? globalTop
+      : (p.col === "full-top" ? pz.top
+        : p.col === "full" ? pz.bottom
+          : (pageSplit(pz.root.dataset.page) && p.col === "left") ? pz.rail
+            : pz.main);
+
     const st = panelState.get(p.id) || { hash: null, fields: {}, root: null, dirty: false };
     panelState.set(p.id, st);
+    // 记住这块面板属于哪一页：未保存的小点要挂到对应的导航项上
+    st.page = owner === "*" ? "" : owner;
 
     const sig = sigFor(p);
     const bare = p.type === "notice" || (p.type === "html" && p.card === false);
@@ -252,6 +515,9 @@ function render(view) {
       }
       st.hash = sig;
       st.type = p.type;
+      // 重建 = 字段结构变了，控件是按服务端的值重新建的：
+      // 用户刚才那些没保存的改动已经随旧控件一起没了，「未保存」标记也该清掉
+      st.dirty = false;
       st.root.innerHTML = "";
       RENDER[p.type] ? RENDER[p.type](p, st, st.root) : (st.root.textContent = `未知面板类型：${p.type}`);
       wireCollapse(p, st);
@@ -264,17 +530,19 @@ function render(view) {
     applyValues(p, st);
     syncDisabled(p, st);
   }
+
+  // 横跨所有页的横幅：单独一块，放在所有页之前
+  const oldGlobal = contentEl.querySelector(":scope > .pane-top");
+  if (oldGlobal) oldGlobal.remove();
+  if (globalTop.childElementCount) contentEl.insertBefore(globalTop, contentEl.firstChild);
+
   for (const [id, st] of panelState) {
     if (!seen.has(id) && st.root) { st.root.remove(); panelState.delete(id); }
   }
-  // 保持 DOM 顺序与 panels 数组一致（面板刷新不改变顺序，但首屏可能打乱）
-  let last = {};
-  for (const p of panels) {
-    const st = panelState.get(p.id);
-    if (!st || !st.root) continue;
-    const key = st.root.parentNode;
-    last[key.id] = st.root;
-  }
+  for (const [, pz] of panes) refreshPaneColumns(pz);
+  applyPageVisibility();
+  renderJobbar();
+  renderSideFoot(view.app || {});
 }
 
 /* 表单值回填：只更新下拉/镜像与从未被用户改过的控件，避免打字被覆盖 */
@@ -296,13 +564,23 @@ function applyValues(p, st) {
         if (h.onBox.checked !== want) { h.onBox.checked = want; h.sync(); }
       }
       const isPreset = (f.presets || []).some((x) => x.value === f.value);
-      h.sel.value = isPreset ? f.value : (f.allow_custom === false ? "" : CUSTOM);
-      if (!isPreset) h.custom.value = f.value || "";
+      const wantSel = isPreset ? f.value : (f.allow_custom === false ? "" : CUSTOM);
+      const wantCustom = f.value || "";
+      // 宿主推了值进来（比如自动选了最快的镜像），界面上现在显示的是新值，
+      // 配置文件里还是旧的 → 这一页欠着一次保存
+      const changed = h.sel.value !== wantSel || (!isPreset && h.custom.value !== wantCustom);
+      h.sel.value = wantSel;
+      if (!isPreset) h.custom.value = wantCustom;
+      if (changed) markDirty(p, st);
       continue;
     }
     if (!force || document.activeElement === h.el) continue;
+    const before = h.type === "bool" ? String(!!h.el.checked) : String(h.el.value ?? "");
     if (h.type === "bool") h.el.checked = !!f.value;
     else h.el.value = f.value ?? "";
+    const after = h.type === "bool" ? String(!!h.el.checked) : String(h.el.value ?? "");
+    // 同上：宿主推值（套用预设、恢复默认）也是「改了还没存」
+    if (before !== after) markDirty(p, st);
   }
   if (st.refreshSummary && st.root && st.root.classList.contains("is-collapsed")) st.refreshSummary();
 }
@@ -376,6 +654,113 @@ const UPD = {
   },
 };
 
+/* ------------------------------------------------------------------ 作业控制条 */
+
+/* 作业控制条：开始 / 停止 / 强制停止 + 任务状态。
+   为什么放框架层而不是让宿主自己拼按钮：停止和强制停止走的是任务中心的两个接口，
+   状态（跑没跑、跑了多久）也只有任务中心知道。宿主只要声明「开始」是哪个任务。 */
+function jobbarPage(spec) {
+  const pages = S.pages || [];
+  const id = spec.page || (pages.length ? pages[0].id : "home");
+  return id;
+}
+
+const JOB_LABEL = {
+  running: "运行中", done: "已完成", failed: "失败",
+  cancelled: "已取消", stopped: "已强制停止", interrupted: "已中断",
+};
+
+function elapsedText(job) {
+  if (!job || !job.started) return "";
+  const secs = Math.max(0, Math.floor(Date.now() / 1000 - job.started));
+  return humanSpan(secs);
+}
+
+function humanSpan(secs) {
+  if (secs < 60) return `${secs} 秒`;
+  const m = Math.floor(secs / 60);
+  if (m < 60) return `${m} 分 ${secs % 60} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+/* 任务结束后的那一行：说清楚「跑完了没有、用了多久」，而不是又变回「等待任务」——
+   用户刚看到进度条停下来，这里就给不出下文，就只能盯着空白的进度条猜。 */
+function jobbarSub(job, status) {
+  if (status === "running") {
+    return `已用 <span class="jb-elapsed">${esc(elapsedText(job))}</span> · 任务在服务端跑，关掉页面也不影响`;
+  }
+  if (!job || !job.id) return "等待任务";
+  const used = job.started && job.finished ? humanSpan(Math.max(0, Math.round(job.finished - job.started))) : "";
+  if (status === "done") return used ? `上次任务用时 ${used}` : "上次任务已完成";
+  if (status === "failed") return job.message ? `失败：${job.message}` : "上次任务失败";
+  if (status === "cancelled") return "上次任务已取消（已完成的产物保留）";
+  if (status === "stopped") return "上次任务被强制停止";
+  if (status === "interrupted") return "上次任务中断了";
+  return "等待任务";
+}
+
+function jobbarHtml(spec) {
+  const job = (S.view && S.view.job) || {};
+  const running = !!job.running;
+  const status = running ? "running" : (job.status || "idle");
+  const label = JOB_LABEL[status] || "就绪";
+  const tone = status === "running" ? "run"
+    : status === "done" ? "done"
+      : (status === "failed" || status === "stopped") ? "fail"
+        : (status === "cancelled" || status === "interrupted") ? "warn" : "";
+  const title = running ? `${label} · ${job.title || "任务"}`
+    : (job.title ? `${label} · ${job.title}` : label);
+  const sub = jobbarSub(job, status);
+
+  const start = spec.start || {};
+  const startBtn = start.id
+    ? `<button type="button" class="btn primary" data-jobbar="start"${running ? " disabled" : ""}>`
+      + `${iconHtml(start.icon || "bi-play-fill")}${esc(start.label || "开始")}</button>`
+    : "";
+
+  return `<div class="jobbar-inner">
+      <div class="jobbar-state">
+        <span class="job-dot ${tone}"></span>
+        <div>
+          <div class="jobbar-title">${esc(title)}</div>
+          <div class="jobbar-sub">${sub}</div>
+        </div>
+      </div>
+      <div class="jobbar-acts">
+        ${startBtn}
+        <button type="button" class="btn warn" data-jobbar="cancel"${running ? "" : " disabled"}>
+          ${iconHtml("bi-pause-circle")}停止</button>
+        <button type="button" class="btn danger" data-jobbar="hard"${running ? "" : " disabled"}>
+          ${iconHtml("bi-stop-fill")}强制停止</button>
+      </div>
+    </div>`
+    + (spec.hint ? `<div class="jobbar-hint">${esc(spec.hint)}</div>` : "");
+}
+
+function renderJobbar() {
+  const spec = (S.view && S.view.jobbar) || null;
+  const want = spec && spec.start ? jobbarPage(spec) : null;
+  for (const [id, pz] of panes) {
+    if (id !== want) {
+      pz.bar.className = "pane-bar";
+      pz.bar.innerHTML = "";
+      pz.bar.hidden = true;
+      continue;
+    }
+    pz.bar.className = "pane-bar jobbar";
+    pz.bar.hidden = false;
+    pz.bar.innerHTML = jobbarHtml(spec);
+  }
+}
+
+/* 已用时长要自己走：任务状态是服务端给的，但秒数得本地每秒更新一次。 */
+function tickElapsed() {
+  const job = (S.view && S.view.job) || {};
+  if (!job.running) return;
+  const n = contentEl.querySelector(".jb-elapsed");
+  if (n) n.textContent = elapsedText(job);
+}
+
 /* ------------------------------------------------------------------ 各类面板 */
 
 const RENDER = {
@@ -420,10 +805,28 @@ const RENDER = {
           <div class="row-label"><span>${esc(it.label)}</span>${it.tag ? `<span class="tag">${esc(it.tag)}</span>` : ""}</div>
           ${it.detail ? `<div class="row-detail">${esc(it.detail)}</div>` : ""}
         </div>`;
-      if (it.action) {
+      if (it.actions && it.actions.length) {
+        // 一行多按钮：模型清单这类「选用 / 试跑 / 删除」共存的列表用。
+        // 每个按钮自带 id 和 params，没带 params 的继承行上的 params。
+        const acts = el("div", "row-acts");
+        for (const a of it.actions) {
+          const b = el("button", `btn ${a.style || "ghost"} sm row-act${a.icon_only ? " icon-only" : ""}`);
+          if (a.icon) b.innerHTML = `${iconHtml(a.icon)}${a.icon_only ? "" : esc(a.label || "")}`;
+          else b.textContent = a.label || "处理";
+          if (a.tooltip) b.title = a.tooltip;
+          else if (a.icon_only) b.title = a.label || "";
+          b.disabled = !!a.disabled;
+          // 行上的 params 给 id，按钮自己的 params 给方向等附加参数；合并后传后端。
+          const bp = Object.assign({}, it.params || {}, a.params || {});
+          b.onclick = () => (a.kind === "job" ? startJob(a.id, bp, b) : runActionButton(a.id, bp, b));
+          acts.appendChild(b);
+        }
+        row.appendChild(acts);
+      } else if (it.action) {
         const b = el("button", "btn ghost sm row-act");
         b.innerHTML = `${esc(it.action_label || "处理")}`;
-        b.onclick = () => runActionButton(it.action, it.params || {}, b);
+        b.onclick = () => (it.kind === "job" ? startJob(it.action, it.params || {}, b)
+                                            : runActionButton(it.action, it.params || {}, b));
         row.appendChild(b);
       } else if (it.value) {
         row.appendChild(el("span", "row-value", esc(it.value)));
@@ -439,6 +842,10 @@ const RENDER = {
   form(p, st, root) {
     root.appendChild(cardHead(p));
     const fields = el("div", "fields");
+    // 用户动过输入框 → 这块表单记成「未保存」：导航项挂个小点，
+    // 顶栏的保存按钮变主色。回填是程序写的值，不算改动（不触发事件）。
+    fields.addEventListener("input", () => markDirty(p, st));
+    fields.addEventListener("change", () => markDirty(p, st));
     st.fields = {};
     for (const f of p.fields || []) fields.appendChild(buildField(p, f, st));
     root.appendChild(fields);
@@ -473,10 +880,14 @@ const RENDER = {
   /* 进度：统计格 + 两条条 + 状态 + 日志槽。结构只建一次，之后由 UPD.progress 改数值。 */
   progress(p, st, root) {
     const head = el("div", "card-head");
+    // 标题在左、状态在右：一行说清「这是哪块 + 现在什么状态」
+    if (p.title) head.appendChild(el("span", "card-title", esc(p.title)));
     const status = el("div", "prog-status", esc(p.status || "就绪"));
     const attach = el("div", "prog-attach", esc(p.attach || ""));
-    head.appendChild(status);
-    head.appendChild(attach);
+    const right = el("div", "prog-right");
+    right.appendChild(status);
+    right.appendChild(attach);
+    head.appendChild(right);
     root.appendChild(head);
 
     // 统计格：数字每秒在变，所以只建一次，值走 UPD（labels 变了才会重建，见 sigFor）
@@ -662,8 +1073,8 @@ async function sendConsole(p, st, cmd) {
 
 function cardHead(p) {
   const h = el("div", "card-head");
-  h.innerHTML = `<span class="card-title">${esc(p.title || "")}</span>` +
-    (p.note ? `<span class="card-note">${esc(p.note)}</span>` : "");
+  h.innerHTML = `<span class="card-title">${esc(p.title || "")}</span>`
+    + (p.note ? `<span class="card-note">${esc(p.note)}</span>` : "");
   return h;
 }
 
@@ -823,14 +1234,26 @@ function buildField(p, f, st) {
     buildMirrorField(wrap, f, st);
   } else {
     const inp = el("input");
-    inp.type = "text";
+    inp.type = f.type === "password" ? "password" : "text";
+    if (inp.type === "password") inp.autocomplete = "off";
     inp.value = f.value || "";
     inp.placeholder = f.placeholder || "";
     const row = el("div", "field-row");
     row.appendChild(inp);
     if (f.pick === "folder" || f.pick === "file") {
+      const isFolder = f.pick === "folder";
+      const pick = el("button", "btn outline");
+      pick.innerHTML = iconHtml("bi-folder2-open");
+      pick.title = "从目录里选" + (isFolder ? "文件夹" : "文件");
+      pick.dataset.pick = isFolder ? "folder" : "file";
+      pick.onclick = () => openPicker(inp.value, isFolder, (chosen) => {
+        inp.value = chosen;
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      row.appendChild(pick);
+
       const b = el("button", "btn outline");
-      b.innerHTML = iconHtml(f.pick === "folder" ? "bi-folder2-open" : "bi-file-earmark");
+      b.innerHTML = iconHtml(isFolder ? "bi-box-arrow-up-right" : "bi-file-earmark");
       b.title = "在文件管理器里打开";
       b.onclick = async () => {
         const res = await post("/api/run", { kind: "act", id: "open_path", params: { path: inp.value } });
@@ -1052,17 +1475,71 @@ function collect(p, st) {
 /* ------------------------------------------------------------------ 按钮 */
 
 /* 跨面板取值：按钮上写 from: ["cfg", "model"]，就把那几块表单的当前值合并进来。
-   为什么需要它：配置拆成好几块（目录 / 模型 / 提示词）放在侧栏，「开始」按钮在另一块里。
-   不这样取，按钮只能拿到自己那块的值，剩下的只能等用户先点保存——「改了没生效」的根源。 */
+   为什么需要它：配置拆成好几块（目录 / 模型 / 提示词）放在不同的导航页，
+   「开始」按钮在首页。不这样取，按钮只能拿到自己那块的值，剩下的只能等用户先点保存——
+   「改了没生效」的根源。
+   from 写 "*" 表示所有表单——全局保存就是这么一次把整份设置发出去。 */
 function collectPanels(ids) {
   const out = {};
-  for (const id of ids || []) {
+  const list = ids || [];
+  const wanted = (list === "*" || (Array.isArray(list) && list.includes("*")))
+    ? formPanelIds() : list;
+  for (const id of wanted) {
     const p = ((S.view && S.view.panels) || []).find((x) => x.id === id);
     const st = panelState.get(id);
     if (!p || !st || p.type !== "form") continue;
     Object.assign(out, collect(p, st));
   }
   return out;
+}
+
+/* 所有表单面板的 id。全局保存要把它们的当前值一起发出去。 */
+function formPanelIds() {
+  return ((S.view && S.view.panels) || [])
+    .filter((x) => x && x.type === "form")
+    .map((x) => x.id);
+}
+
+/* 这块表单是不是「设置表」。
+   设置表才配未保存标记、才进全局保存——像「补录模型」那种临时表单，
+   它的值靠表单自己的那颗按钮提交，不该把顶栏的保存按钮点亮。
+   判定看两处：宿主显式标了 settings，或者表单里带一颗 save 按钮
+   （form(save=True) 生成的就是它）。 */
+function isSettingsPanel(p) {
+  if (!p || p.type !== "form") return false;
+  if (p.settings === true) return true;
+  return (p.buttons || []).some((b) => b && b.save);
+}
+
+/* 所有设置表表单的 id。全局保存只发这些。 */
+function settingsPanelIds() {
+  return ((S.view && S.view.panels) || [])
+    .filter((x) => isSettingsPanel(x))
+    .map((x) => x.id);
+}
+
+/* 保存设置：把面板的当前值发给后端的 settings:save 动作。
+   ids 给具体面板（存本页）或 "*"（存所有设置表）。存完把对应的「未保存」标记清掉。
+   存多大范围是前端决定的——它决定发多少字段过去，后端只管把属于设置的写下去。 */
+async function saveSettings(spec, ids, btn) {
+  spin(btn, true);
+  const isAll = ids === "*" || (Array.isArray(ids) && ids.includes("*"));
+  const want = isAll ? settingsPanelIds() : ids;
+  const params = collectPanels(want);
+  params.scope = spec.scope || "page";
+  try {
+    const res = await post("/api/run", { kind: "act", id: spec.id, params });
+    if (res.error) toast({ text: res.error, tone: "fail" });
+    else {
+      toast(res.toast || { text: "已保存", tone: "ok" });
+      clearDirty(want);
+    }
+  } catch (e) {
+    toast({ text: `保存失败：${e.message}`, tone: "fail" });
+  } finally {
+    spin(btn, false);
+    setTimeout(loop, 80);
+  }
 }
 
 function paramsFor(spec, p, st) {
@@ -1082,6 +1559,11 @@ function makeButton(spec, p, st) {
   } else if (spec.kind === "job") {
     if (spec.needs_idle) b.dataset.needs_idle = "1";
     b.onclick = () => startJob(spec.id, paramsFor(spec, p, st), b);
+  } else if (spec.save) {
+    // 保存按钮：scope="page" 只存这块表单，scope="all" 把所有表单一起存。
+    // 存完要把对应的「未保存」标记清掉，所以走 saveSettings 而不是 runActionButton。
+    const scope = spec.scope || "page";
+    b.onclick = () => saveSettings(spec, scope === "all" ? "*" : [p.id], b);
   } else {
     if (spec.needs_idle) b.dataset.needs_idle = "1";
     b.onclick = () => runActionButton(spec.id, paramsFor(spec, p, st), b);
@@ -1096,7 +1578,15 @@ function buttonRow(specs) {
     b.innerHTML = `${iconHtml(s.icon)}${esc(s.label || "")}`;
     if (s.tooltip) b.title = s.tooltip;
     if (s.needs_idle) b.dataset.needs_idle = "1";
-    b.onclick = () => runActionButton(s.id, s.params || {}, b);
+    if (s.save) {
+      const scope = s.scope || "all";
+      b.onclick = () => saveSettings(s, scope === "all" ? "*" : [], b);
+    } else if (s.kind === "job") {
+      // 列表面板的 actions 也可能是作业（比如「检查更新」是个 job），按 kind 分派
+      b.onclick = () => startJob(s.id, s.params || {}, b);
+    } else {
+      b.onclick = () => runActionButton(s.id, s.params || {}, b);
+    }
     row.appendChild(b);
   }
   return row;
@@ -1106,7 +1596,9 @@ function spin(btn, on) {
   if (!btn) return;
   btn.classList.toggle("spin", on);
   if (on) btn.dataset.wasOff = btn.disabled ? "1" : "";
-  btn.disabled = on ? true : btn.dataset.wasOff !== "1";
+  // wasOff 只有 "1"（原本就禁用）和 ""（原本可用）两种值。
+  // 恢复时若写 !== "1"，空串会被当成 true，按钮执行一次就永久变灰。
+  btn.disabled = on ? true : btn.dataset.wasOff === "1";
 }
 
 async function runActionButton(id, params, btn, spec) {
@@ -1139,11 +1631,18 @@ async function startJob(id, params, btn) {
   }
 }
 
-async function control(op) {
-  const res = await post("/api/control", { op });
-  if (res.error) toast({ text: res.error, tone: "fail" });
-  else if (res.toast) toast(res.toast);
-  setTimeout(loop, 80);
+async function control(op, btn) {
+  spin(btn, true);
+  try {
+    const res = await post("/api/control", { op });
+    if (res.error) toast({ text: res.error, tone: "fail" });
+    else if (res.toast) toast(res.toast);
+  } catch (e) {
+    toast({ text: `操作失败：${e.message}`, tone: "fail" });
+  } finally {
+    spin(btn, false);
+    setTimeout(loop, 80);
+  }
 }
 
 /* ------------------------------------------------------------------ 日志 */
@@ -1169,7 +1668,337 @@ function appendLog(lines) {
   if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
 }
 
+/* ------------------------------------------------------------------ 目录选择 */
+
+/* 浏览器拿不到本机绝对路径（安全限制），所以选目录走后端列一层、前端逐级进。
+   动态建节点、不塞进 index.html：宿主只需复制 web/ 这一份，不用改页面骨架。
+
+   这一块按「选目录时顺手要干的事」做齐了四件：
+     · 路径能直接粘进去
+     · 最近去过的历史能逐条删，也能全清
+     · 能当场建一个新目录
+     · 能当场删掉一个目录（空的确认一下就删；不空的要按名字确认） */
+
+const PICKER_HIST_KEY = "velluwork.picker.history";
+const PICKER_HIST_MAX = 12;
+
+function pickHistory() {
+  try {
+    const raw = localStorage.getItem(PICKER_HIST_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x) : [];
+  } catch (e) { return []; }
+}
+
+function pickHistorySave(list) {
+  try { localStorage.setItem(PICKER_HIST_KEY, JSON.stringify(list.slice(0, PICKER_HIST_MAX))); }
+  catch (e) { /* 隐私模式可能不让写 */ }
+}
+
+/* 老版本只记了「上次待过的地方」一个，搬进新的历史里 */
+function pickHistorySeed() {
+  if (pickHistory().length) return;
+  try {
+    const old = localStorage.getItem("velluwork.picker.last");
+    if (old) pickHistorySave([old]);
+  } catch (e) { /* 忽略 */ }
+}
+
+function pickHistoryAdd(p) {
+  if (!p) return;
+  pickHistorySave([p, ...pickHistory().filter((x) => x !== p)]);
+}
+
+function pickHistoryRemove(p) {
+  pickHistorySave(pickHistory().filter((x) => x !== p));
+}
+
+function pickBaseName(p) {
+  const parts = String(p || "").split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
+function pickSamePath(a, b) {
+  const norm = (s) => String(s || "").replace(/[\\/]+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+}
+
+async function openPicker(initial, foldersOnly, onPick) {
+  pickHistorySeed();
+  let box = document.getElementById("pathPicker");
+  if (box) box.remove();
+  box = el("div", "picker");
+  box.id = "pathPicker";
+  box.innerHTML = `
+    <div class="picker-card">
+      <div class="picker-head">
+        <i class="bi bi-folder2-open"></i>
+        <span>选择${foldersOnly ? "文件夹" : "文件"}</span>
+        <button type="button" class="btn ghost sm picker-act" data-new-open><i class="bi bi-folder-plus"></i>新建文件夹</button>
+      </div>
+      <div class="picker-new" hidden>
+        <input type="text" placeholder="新文件夹的名字" aria-label="新文件夹的名字" maxlength="120" autocomplete="off">
+        <button type="button" class="btn primary sm" data-new-ok>建好</button>
+        <button type="button" class="btn ghost sm" data-new-cancel>取消</button>
+      </div>
+      <div class="picker-path">
+        <input type="text" aria-label="目录路径" placeholder="也可以直接粘一个完整路径" autocomplete="off">
+        <button type="button" class="btn ghost sm" data-go>转到</button>
+      </div>
+      <div class="picker-hist">
+        <div class="picker-hist-head">
+          <span>最近去过</span>
+          <button type="button" class="btn ghost sm" data-hist-clear>清空</button>
+        </div>
+        <div class="picker-hist-list" aria-label="最近去过的目录"></div>
+      </div>
+      <div class="picker-list" aria-label="目录内容"></div>
+      <div class="picker-foot">
+        <span class="picker-current"></span>
+        <button type="button" class="btn danger sm" data-del hidden>删除此目录</button>
+        <button type="button" class="btn ghost sm" data-cancel>取消</button>
+        <button type="button" class="btn primary sm" data-ok>选这里</button>
+      </div>
+      <div class="picker-confirm" hidden></div>
+    </div>`;
+  document.body.appendChild(box);
+
+  const card = box.querySelector(".picker-card");
+  const pathInp = box.querySelector(".picker-path input");
+  const list = box.querySelector(".picker-list");
+  const current = box.querySelector(".picker-current");
+  const histBox = box.querySelector(".picker-hist");
+  const histList = box.querySelector(".picker-hist-list");
+  const newRow = box.querySelector(".picker-new");
+  const newInp = newRow.querySelector("input");
+  const delBtn = box.querySelector("[data-del]");
+  const okBtn = box.querySelector("[data-ok]");
+  const confirmBox = box.querySelector(".picker-confirm");
+  let here = "";
+  let parentPath = "";
+  let canRemove = false;
+  let removeReason = "";
+
+  const close = () => { box.remove(); document.removeEventListener("keydown", onKey); };
+  function onKey(e) { if (e.key === "Escape" && confirmBox.hidden) close(); }
+  document.addEventListener("keydown", onKey);
+  box.querySelector("[data-cancel]").onclick = close;
+  box.onclick = (e) => { if (e.target === box) close(); };
+
+  /* 输入框里的路径跟当前目录不一致时，主按钮改口为「转到这里」——
+     免得粘完路径按「选这里」选了个不存在的目录。 */
+  function syncOk() {
+    const typed = pathInp.value.trim();
+    okBtn.textContent = (typed && !pickSamePath(typed, here)) ? "转到这里" : "选这里";
+  }
+
+  /* ---------------------------------------------------------------- 历史 */
+  function renderHistory() {
+    const items = pickHistory();
+    histList.innerHTML = "";
+    histBox.hidden = !items.length;
+    for (const p of items) {
+      const row = el("div", "picker-item picker-hist-item");
+      const name = el("span", "");
+      name.textContent = p;
+      name.title = p;
+      name.onclick = () => load(p);
+      row.appendChild(el("i", "bi bi-clock-history"));
+      row.appendChild(name);
+      const x = el("button", "picker-x");
+      x.innerHTML = iconHtml("bi-x-lg");
+      x.title = "从最近去过里删掉";
+      x.onclick = (e) => {
+        e.stopPropagation();
+        pickHistoryRemove(p);
+        renderHistory();
+      };
+      row.appendChild(x);
+      histList.appendChild(row);
+    }
+    const clearBtn = box.querySelector("[data-hist-clear]");
+    clearBtn.disabled = !items.length;
+  }
+
+  /* ---------------------------------------------------------------- 列目录 */
+  async function load(path) {
+    const wanted = String(path || "").trim();
+    pathInp.value = wanted;
+    list.textContent = "读取中…";
+    try {
+      const res = await post("/api/run", {
+        kind: "act", id: "browse_path",
+        params: { path: wanted, folders_only: foldersOnly },
+      });
+      if (res.error) { list.textContent = res.error; syncOk(); return; }
+      const b = res.browse || {};
+      here = b.path || "";
+      parentPath = b.parent || "";
+      canRemove = !!b.can_remove;
+      removeReason = b.reason || "";
+      pathInp.value = here;
+      current.textContent = here;
+      pickHistoryAdd(here);
+      renderHistory();
+      syncOk();
+      delBtn.hidden = !canRemove;
+      delBtn.title = canRemove ? "删掉当前这个目录" : (removeReason || "这个目录不能删");
+      list.innerHTML = "";
+      if (wanted && !pickSamePath(wanted, here)) {
+        const note = el("div", "picker-note");
+        note.innerHTML = `<i class="bi bi-info-circle"></i><span>没有这个目录，先到了 ${esc(here)}</span>`;
+        list.appendChild(note);
+      }
+      if (b.parent) {
+        const up = el("button", "picker-item");
+        up.innerHTML = `<i class="bi bi-arrow-up-left"></i><span>.. 上一级</span>`;
+        up.onclick = () => load(b.parent);
+        list.appendChild(up);
+      }
+      for (const e of b.entries || []) {
+        const row = el("button", "picker-item");
+        row.innerHTML = `<i class="bi ${e.dir ? "bi-folder-fill" : "bi-file-earmark"}"></i><span>${esc(e.name)}</span>`;
+        row.onclick = () => {
+          if (e.dir) load(e.path);
+          else { pathInp.value = e.path; here = e.path; syncOk(); }
+        };
+        list.appendChild(row);
+      }
+      if (!list.childElementCount) list.textContent = "这一层没有内容";
+    } catch (err) {
+      list.textContent = `读取失败：${err.message}`;
+      syncOk();
+    }
+  }
+
+  /* ---------------------------------------------------------------- 新建目录 */
+  const newOpen = box.querySelector("[data-new-open]");
+  const newCancel = box.querySelector("[data-new-cancel]");
+  const newOk = box.querySelector("[data-new-ok]");
+  newOpen.onclick = () => { newRow.hidden = false; newInp.value = ""; newInp.focus(); };
+  newCancel.onclick = () => { newRow.hidden = true; newInp.value = ""; };
+  newInp.onkeydown = (e) => { if (e.key === "Enter") newOk.click(); };
+  newOk.onclick = async () => {
+    const name = newInp.value.trim();
+    if (!name) { newInp.focus(); return; }
+    const res = await post("/api/run", {
+      kind: "act", id: "make_dir",
+      params: { parent: here || initial || "", name },
+    });
+    if (res.error) { toast({ text: res.error, tone: "fail" }); newInp.focus(); return; }
+    newRow.hidden = true;
+    newInp.value = "";
+    toast({ text: `已新建 ${name}`, tone: "ok" });
+    load(res.path);
+  };
+
+  /* ---------------------------------------------------------------- 删目录 */
+  function showConfirm(target, items) {
+    const name = pickBaseName(target);
+    const needsName = items > 0;
+    confirmBox.innerHTML = `
+      <div class="picker-confirm-card">
+        <div class="picker-confirm-title"><i class="bi bi-exclamation-triangle-fill"></i>删除目录</div>
+        <div class="picker-confirm-path">${esc(target)}</div>
+        <div class="picker-confirm-warn">${needsName
+          ? `这个目录里有 ${items} 项，删掉就找不回来了。`
+          : "这个目录是空的，删掉就行。"}</div>
+        ${needsName ? `<div class="picker-confirm-row">
+            <input type="text" placeholder="输入目录名 ${esc(name)} 以确认" aria-label="输入目录名以确认" autocomplete="off">
+          </div>` : ""}
+        <div class="picker-confirm-acts">
+          <button type="button" class="btn ghost sm" data-confirm-cancel>取消</button>
+          <button type="button" class="btn danger sm" data-confirm-ok${needsName ? " disabled" : ""}>删除</button>
+        </div>`;
+    confirmBox.hidden = false;
+    const ok = confirmBox.querySelector("[data-confirm-ok]");
+    const inp = confirmBox.querySelector("input");
+    confirmBox.querySelector("[data-confirm-cancel]").onclick = () => { confirmBox.hidden = true; };
+    if (needsName && inp) {
+      inp.focus();
+      inp.oninput = () => { ok.disabled = inp.value.trim() !== name; };
+      inp.onkeydown = (e) => { if (e.key === "Enter" && !ok.disabled) ok.click(); };
+    }
+    ok.onclick = async () => {
+      ok.disabled = true;
+      const res = await post("/api/run", {
+        kind: "act", id: "remove_dir",
+        params: { path: target, recursive: true },
+      });
+      if (res.error) {
+        toast({ text: res.error, tone: "fail" });
+        confirmBox.hidden = true;
+        return;
+      }
+      confirmBox.hidden = true;
+      toast({ text: "目录已删除", tone: "ok" });
+      load(parentPath || "");
+    };
+  }
+
+  delBtn.onclick = async () => {
+    if (!here) return;
+    const probe = await post("/api/run", {
+      kind: "act", id: "remove_dir",
+      params: { path: here, dry_run: true },
+    });
+    if (probe.error) { toast({ text: probe.error, tone: "fail" }); return; }
+    showConfirm(here, probe.items || 0);
+  };
+
+  /* ---------------------------------------------------------------- 收尾 */
+  box.querySelector("[data-go]").onclick = () => load(pathInp.value.trim());
+  pathInp.onkeydown = (e) => { if (e.key === "Enter") load(pathInp.value.trim()); };
+  pathInp.oninput = syncOk;
+  box.querySelector("[data-hist-clear]").onclick = () => {
+    pickHistorySave([]);
+    renderHistory();
+  };
+  okBtn.onclick = () => {
+    const typed = pathInp.value.trim();
+    if (typed && !pickSamePath(typed, here)) { load(typed); return; }
+    const chosen = here || typed;
+    if (!chosen) return;
+    pickHistoryAdd(chosen);
+    onPick(chosen);
+    close();
+  };
+  load(initial || "");
+}
+
 /* ------------------------------------------------------------------ 启动 */
 
 bootEl = document.getElementById("boot");
+contentEl = document.getElementById("content");
+navEl = document.getElementById("nav");
+topEl = document.getElementById("topbar");
+sideEl = document.getElementById("sidebar");
+scrimEl = document.getElementById("navScrim");
+footEl = document.getElementById("sideFoot");
+
+if (scrimEl) scrimEl.onclick = closeDrawer;
+const closeBtn = document.getElementById("navClose");
+if (closeBtn) closeBtn.onclick = closeDrawer;
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawer();
+});
+
+// 作业控制条的按钮：事件委托，内容区重绘也不用重新挂
+contentEl.addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-jobbar]");
+  if (!b || b.disabled) return;
+  const kind = b.dataset.jobbar;
+  const spec = (S.view && S.view.jobbar) || {};
+  if (kind === "start") {
+    const start = spec.start || {};
+    if (!start.id) return;
+    startJob(start.id, collectPanels(start.from || []), b);
+  } else if (kind === "cancel") {
+    control("cancel", b);
+  } else if (kind === "hard") {
+    control("hard", b);
+  }
+});
+
+setInterval(tickElapsed, 1000);
 loop();

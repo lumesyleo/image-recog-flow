@@ -24,7 +24,8 @@ class Panel:
     type = "html"
 
     def __init__(self, studio, pid: str, title: str = "", col: str = "main",
-                 note: str = "", hint: str = "", visible: bool = True) -> None:
+                 note: str = "", hint: str = "", visible: bool = True,
+                 page: str = "") -> None:
         self.studio = studio
         self.id = pid
         self.title = title
@@ -32,6 +33,8 @@ class Panel:
         self.note = note
         self.hint = hint
         self.visible = visible
+        # 所属页签（页签由 Studio.pages 定义）。空 = 归第一页；"*" = 每页都显示。
+        self.page = page
         self.data: dict = {}
         # 「把字段值推给前端」的计数器：表单字段的 value 不计入指纹（否则用户正在输入的字
         # 会被下一次轮询冲掉），所以宿主改值必须显式声明一次，前端才回填。
@@ -72,6 +75,8 @@ class Panel:
             d["note"] = self.note
         if self.hint:
             d["hint"] = self.hint
+        if self.page:
+            d["page"] = self.page
         d.update(self.data)
         if self.apply:
             d["apply"] = self.apply
@@ -258,8 +263,9 @@ class ConsolePanel(Panel):
 
     def __init__(self, studio, pid: str = "console", title: str = "终端",
                  col: str = "full", prompt: str = ">", cwd=None,
-                 placeholder: str = "输入命令，回车执行", hint: str = "") -> None:
-        super().__init__(studio, pid, title=title, col=col, hint=hint)
+                 placeholder: str = "输入命令，回车执行", hint: str = "",
+                 page: str = "") -> None:
+        super().__init__(studio, pid, title=title, col=col, hint=hint, page=page)
         self._lines: deque = deque(maxlen=self.CAP)
         self._seq = 0
         self._lock = threading.RLock()

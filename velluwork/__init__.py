@@ -11,7 +11,9 @@
     assets        远程资源集（模型权重这类）
     envcheck      环境自检（不 import 重库）
     files         文件扫描、格式化、打开
-    net           调本地 HTTP 服务（可取消的 POST、探活）
+    net           调 HTTP 服务（可取消的 POST、探活、鉴权头）
+    llm           多接口模型调用（OpenAI / Anthropic / Gemini）
+    models        模型清单（探测 + 手填、命名、选中、试跑）
     proc          子进程（短命令 / 常驻服务）
     cli           一条命令行 → 表单字段 + 任务（模板、占位符、进度解析）
     jobs          任务中心（单任务、软取消、强制停止）
@@ -21,7 +23,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.6.0"
+__version__ = "0.6.3"
 
 from .app import Studio
 from .config import Settings
@@ -36,8 +38,10 @@ from . import (  # noqa: E402
     envcheck,
     files,
     jobs,
+    llm,
     log,
     mirrors,
+    models,
     net,
     panels,
     pkg,
@@ -57,8 +61,10 @@ __all__ = [
     "envcheck",
     "files",
     "jobs",
+    "llm",
     "log",
     "mirrors",
+    "models",
     "net",
     "panels",
     "pkg",

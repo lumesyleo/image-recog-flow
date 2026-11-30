@@ -1,19 +1,20 @@
 """批量图片 AI 识别 —— velluwork-kit 版（v2）
 
-v1 是 NiceGUI 写的：页面状态绑在 Python 进程里，刷新就丢；日志推送要靠 `ui.timer` 兜住
-客户端上下文；暂停/终止靠 cancel 当前 asyncio 任务，全局单例一把梭。
+界面走 velluwork-kit 的「宿主出 JSON、浏览器照着画」；业务逻辑保持独立：
 
-这一版把界面换成 velluwork-kit 的「宿主出 JSON、浏览器照着画」，业务逻辑照旧：
-
-    配置      三块表单（目录 / 模型 / 提示词），「开始」按钮跨面板取值，不用先点保存
+    布局      左侧纵向导航，右侧是当前导航项的内容
+    工作台    作业控制条（开始 / 停止 / 强制停止）+ 进度 + 日志 + 结果 + 环境自检
+    配置      目录 / 接口 / 图像 / 提示词 / 合并 各占一个导航项，改一次长期用
+    接口      OpenAI 兼容 / Anthropic / Gemini 三档，本地服务或远程 API 都能用
+    清单      拉取接口上的模型，改名、备注、排序、选用；同一接口下可存多套方案
     运行      任务在服务端线程里跑；刷新页面、关标签页、换台机器看，进度都一样
     停止      取消 = 做完这张就停（保住产物）；强制停止 = 注入异常，立刻断开请求
     过程      统计格 + 两条进度 + 日志 + 逐图台账
     结果      每张图一张卡，点开就是那个 .md 文件
-    环境      模型服务连不连得上、GGUF 在不在、目录可不可写
-    顺带      一键拉起 llama-server；把结果合并成单文件（原来 txt-md-merge.js 的活儿）
+    环境      接口连不连得上、API Key 对不对、目录可不可写
+    顺带      把结果合并成单文件
 
-启动：python app.py            （默认 8280，与 v1 相同）
+启动：python app.py            （默认 8280）
       python app.py --port 8300 --no-browser
 """
 
@@ -31,10 +32,10 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 import velluwork as kit
-from velluwork import envcheck, files, net, proc
+from velluwork import envcheck, files, llm, models as modelkit, net
 from velluwork.envcheck import FAIL, OK, WARN
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.4.0"
 ROOT = Path(__file__).resolve().parent
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
@@ -78,14 +79,6 @@ THEME_PRESETS = {
                   "无法确认的信息一律写“图片中未体现”。",
 }
 
-# model-start.bat 里的那一行；在界面上可以改，改完会存进 app_settings.json
-DEFAULT_SERVICE_CMD = (
-    'llama-server -m "D:\\Models\\model\\Qwen3VL-8B-Instruct-Q4_K_M.gguf" '
-    '--mmproj "D:\\Models\\mmproj\\mmproj-Qwen3VL-8B-Instruct-F16.gguf" '
-    "--host 0.0.0.0 --port 8186 --gpu-layers 32 -c 60000 -t 8 --temp 0.1 "
-    "--cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on"
-)
-
 DEFAULT_SETTINGS = {
     # 目录与输出
     "input_dir": "",
@@ -93,14 +86,15 @@ DEFAULT_SETTINGS = {
     "sort_by": "name",
     "out_format": "md",
     "overwrite": False,
-    # 接口与模型
+    # 接口与模型：provider 决定 payload/鉴权/响应怎么解析，细节在 velluwork.llm
+    "provider": "openai",
     "api_url": "http://127.0.0.1:8186/v1/chat/completions",
+    "api_key": "",
     "model_name": "Qwen3VL-8B",
     "timeout_seconds": 120,
     "max_retries": 3,
     "max_image_dimension": 1920,
     "jpeg_quality": 85,
-    "service_cmd": DEFAULT_SERVICE_CMD,
     # 提示词
     "theme_guide": "",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
@@ -227,16 +221,45 @@ st = kit.Studio(
     bounds=BOUNDS,
     # 首次运行按仓库里的模板生成 app_settings.json；模板入库、本机那份被 .gitignore 忽略
     settings_template="app_settings.example.json",
+    # 顶栏的全局保存：设置拆到好几个导航页以后，「保存」不能只长在一页上。
+    # 每页再各自带一颗「保存设置」（各表单 save=True 生成），存哪页算哪页。
+    global_save=True,
+    # 导航：左侧那一列入口，右侧是当前入口的内容。
+    # 一类卡片一页、每页一列——分栏会把卡片挤成窄条，不如按类别拆开清爽。
+    pages=[
+        {"id": "home", "label": "工作台", "icon": "bi-speedometer2", "group": "工作"},
+        {"id": "out", "label": "识别结果", "icon": "bi-file-earmark-text", "group": "工作"},
+        {"id": "env", "label": "环境自检", "icon": "bi-clipboard2-check", "group": "工作"},
+        {"id": "dirs", "label": "目录与输出", "icon": "bi-folder2-open", "group": "配置"},
+        {"id": "api", "label": "模型接口", "icon": "bi-plug", "group": "配置"},
+        {"id": "models", "label": "模型清单", "icon": "bi-list-ul", "group": "配置"},
+        {"id": "image", "label": "图像设置", "icon": "bi-image", "group": "配置"},
+        {"id": "prompt", "label": "提示词", "icon": "bi-chat-left-text", "group": "配置"},
+        {"id": "merge", "label": "合并输出", "icon": "bi-intersect", "group": "配置"},
+        # 先占个位：设置项已经按分类拆到上面了，这一项以后再启用
+        {"id": "advanced", "label": "高级设置", "icon": "bi-sliders", "group": "其他",
+         "disabled": True,
+         "empty": "设置项已经按分类拆到上面的导航里，这一项先留着不用；以后放只放不常用的高级开关。"},
+    ],
 )
 s = st.settings
 s.seed_from(ROOT / "config.json")          # 第一次运行：把 v1 的 config.json 抄过来
 
+# 作业控制条：开始 / 停止 / 强制停止，都放在工作台顶部。
+# 开始要跨面板取值（目录、接口、图像、提示词分属不同导航项），所以写 from。
+st.jobbar(
+    start={"id": "recognize", "label": "开始识别", "icon": "bi-play-fill",
+           "from": ["cfg", "model", "image", "prompt"]},
+    page="home",
+    hint="任务在服务端跑：刷新页面、关标签页都不影响，重新打开还能接上进度。",
+)
+
 notice = st.notice(
     "notice", title="模型服务没连上", tone="warn", icon="bi-plug", col="full-top",
-    text="接口探不通。点右边直接拉起本地服务，或先手工运行 model-start.bat。",
+    page="home",
+    text="接口探不通。核对接口地址和 API Key，或确认模型服务已经启动。",
     visible=False,
     actions=[
-        {"id": "service:start", "label": "启动服务", "icon": "bi-play-circle", "style": "outline sm"},
         {"id": "checks:refresh", "label": "重新检测", "icon": "bi-arrow-clockwise", "style": "ghost sm"},
     ],
 )
@@ -265,39 +288,33 @@ def dir_state(raw, must_exist: bool = True) -> tuple[str, str]:
 
 
 def check_api() -> tuple[str, str]:
-    base = net.base_url(s.get("api_url"))
-    ok, detail = net.probe(base + "/models", timeout=2.5)
-    return (OK, detail) if ok else (FAIL, f"{detail}（服务没起来？）")
+    """按 provider 探活并列模型。4xx 也算通（net.probe 的约定），区分「服务没起」和「鉴权没过」。"""
+    key = str(s.get("provider") or "openai")
+    url = str(s.get("api_url") or "").strip()
+    if not url:
+        return FAIL, "接口地址是空的"
+    try:
+        names, detail = llm.models(key, url, api_key=str(s.get("api_key") or ""), timeout=3)
+    except ValueError as exc:
+        return FAIL, str(exc)
+    if names:
+        return OK, f"{detail} · {len(names)} 个模型：" + "、".join(names[:2])
+    # 探得通但列不出模型也算通：有些兼容端点不提供 /models
+    return OK, f"{detail} · 未列出模型（不影响调用）"
 
 
-def check_model_file() -> tuple[str, str]:
-    """从服务命令里抠出 -m 的路径，看看文件在不在。不加载模型，只 stat。"""
-    args = proc.split_cmd(s.get("service_cmd"))
-    path = ""
-    for i, a in enumerate(args):
-        if a in ("-m", "--model", "--model-path") and i + 1 < len(args):
-            path = args[i + 1]
-            break
-    if not path:
-        return WARN, "服务命令里没写 -m <模型文件>"
-    p = Path(path)
-    if p.is_file():
-        return OK, f"{p.name} · {files.human_size(p.stat().st_size)}"
-    return WARN, f"找不到这个文件：{path}"
-
-
-checks = st.checks(title="环境自检")
+checks = st.checks(title="环境自检", col="main", page="env")
 checks.add("python", "Python 解释器", envcheck.check_python)
 checks.add("pillow", "Pillow", lambda: envcheck.check_package("Pillow"))
-checks.add("api", "模型服务", check_api, action="service:start", action_label="启动服务")
-checks.add("model", "模型文件", check_model_file)
+checks.add("api", "模型接口", check_api, action="checks:refresh", action_label="重新检测")
 checks.add("indir", "输入目录", lambda: dir_state(s.get("input_dir")))
 checks.add("outdir", "输出目录", lambda: dir_state(s.get("output_dir"), must_exist=False))
 
 # ---- 目录与输出 ----
 cfg = st.form(
-    "cfg", title="目录与输出", col="left",
-    hint="改完直接点「开始识别」就行：界面上的值会先并进配置再开跑，不需要先保存。",
+    "cfg", title="目录与输出", col="main", page="dirs",
+    hint="改完点本页的「保存设置」存下来；直接点「开始识别」也行——界面上的值会先并进配置再开跑。",
+    save=True,
     fields=[
         {"key": "input_dir", "label": "输入目录", "value": s.get("input_dir"),
          "placeholder": r"D:\Images", "pick": "folder"},
@@ -313,43 +330,184 @@ cfg = st.form(
         {"type": "bool", "key": "overwrite", "label": "覆盖已存在的输出", "value": bool(s.get("overwrite"))},
     ],
     buttons=[
-        {"id": "config:save", "label": "保存全部设置", "icon": "bi-check2", "style": "outline sm",
-         "from": ["cfg", "model", "prompt", "merge"]},
         {"id": "config:open_out", "label": "打开输出目录", "icon": "bi-folder2-open", "style": "ghost sm"},
     ],
 )
 
-# ---- 模型 / 接口 ----
+# ---- 模型接口：只管怎么连，用哪个模型在下面的清单里选 ----
 model = st.form(
-    "model", title="模型 / 接口", col="left",
-    hint="接口是 OpenAI 兼容格式，llama.cpp / Ollama / LM Studio 都能直接填。",
+    "model", title="模型接口", col="main", page="api",
+    hint="三家格式都支持。服务要自己先起好，这里只填接口地址；远程 API 直接用官方地址。",
+    save=True,
     fields=[
+        {"type": "select", "key": "provider", "label": "接口格式",
+         "value": str(s.get("provider") or "openai"), "options": llm.choices(),
+         "hint": "OpenAI 兼容端点（本地 llama.cpp / Ollama / LM Studio，远程各家）都选第一项"},
         {"key": "api_url", "label": "接口地址", "value": s.get("api_url"),
-         "placeholder": "http://127.0.0.1:8186/v1/chat/completions"},
-        {"key": "model_name", "label": "模型名称", "value": s.get("model_name"),
-         "placeholder": "Qwen3VL-8B"},
+         "placeholder": "http://127.0.0.1:8186/v1/chat/completions",
+         "hint": "写到 /v1 也行，程序会自己补 /chat/completions"},
+        {"type": "password", "key": "api_key", "label": "API Key", "value": s.get("api_key"),
+         "placeholder": "远程服务必填；本地服务留空", "optional": True,
+         "hint": "只遮显示，明文写在本机 app_settings.json（已 gitignore）"},
         {"type": "number", "key": "timeout_seconds", "label": "单张超时（秒）",
          "value": s.get("timeout_seconds"), "min": 10, "max": 3600, "step": 10},
         {"type": "number", "key": "max_retries", "label": "最多尝试次数",
          "value": s.get("max_retries"), "min": 1, "max": 10, "hint": "含首次；本机模型正常时 1 次就够"},
-        {"type": "number", "key": "max_image_dimension", "label": "图片最大边长（px）",
-         "value": s.get("max_image_dimension"), "min": 512, "max": 8000, "step": 128,
-         "hint": "越大越清晰也越慢；1920 一般够 OCR"},
-        {"type": "number", "key": "jpeg_quality", "label": "JPEG 质量",
-         "value": s.get("jpeg_quality"), "min": 50, "max": 95, "step": 5},
-        {"type": "textarea", "key": "service_cmd", "label": "本地服务命令", "value": s.get("service_cmd"),
-         "hint": "「启动服务」会把这一行拆成参数跑（就是 model-start.bat 里那行）"},
     ],
     buttons=[
         {"id": "api:test", "label": "测试连接", "icon": "bi-plug", "style": "outline sm"},
-        {"id": "service:start", "label": "启动服务", "icon": "bi-play-circle", "style": "outline sm"},
-        {"id": "service:stop", "label": "停止服务", "icon": "bi-stop-circle", "style": "ghost sm"},
+        {"id": "api:preset", "label": "套用默认地址", "icon": "bi-magic", "style": "ghost sm"},
     ],
 )
 
+# ---- 图像设置 ----
+image = st.form(
+    "image", title="图像设置", col="main", page="image",
+    hint="送进模型之前先缩一遍。越大越清晰也越慢；1920 一般够 OCR。",
+    save=True,
+    fields=[
+        {"type": "number", "key": "max_image_dimension", "label": "图片最大边长（px）",
+         "value": s.get("max_image_dimension"), "min": 512, "max": 8000, "step": 128},
+        {"type": "number", "key": "jpeg_quality", "label": "JPEG 质量",
+         "value": s.get("jpeg_quality"), "min": 50, "max": 95, "step": 5},
+    ],
+)
+
+# ---- 模型清单：探到的 + 手填的，选一个用，试跑一次看答复 ----
+# 清单是本机派生数据，换成 model_catalog.json 单独存，不混进 app_settings.json。
+CATALOG_FILE = ROOT / "model_catalog.json"
+catalog = modelkit.Catalog().load(CATALOG_FILE)
+
+MODEL_ACTS = [
+    {"id": "model:use", "label": "选用", "style": "outline sm", "icon": "bi-check2"},
+    {"id": "model:up", "label": "上移", "style": "ghost sm", "icon": "bi-arrow-up",
+     "icon_only": True, "params": {"delta": -1}},
+    {"id": "model:down", "label": "下移", "style": "ghost sm", "icon": "bi-arrow-down",
+     "icon_only": True, "params": {"delta": 1}},
+    {"id": "model:probe", "label": "试跑", "style": "ghost sm", "icon": "bi-play",
+     "icon_only": True},
+    {"id": "model:edit", "label": "改名/备注", "style": "ghost sm", "icon": "bi-pencil",
+     "icon_only": True},
+    {"id": "model:remove", "label": "删除", "style": "ghost sm", "icon": "bi-trash",
+     "icon_only": True},
+]
+
+SCHEME_ACTS = [
+    {"id": "scheme:load", "label": "载入", "style": "outline sm", "icon": "bi-folder2-open"},
+    {"id": "scheme:delete", "label": "删除", "style": "ghost sm", "icon": "bi-trash",
+     "icon_only": True},
+]
+
+
+def _model_states() -> dict[str, str]:
+    """查服务上各模型当前是什么状态。查不到就当没这回事——不能为了显示状态把界面卡住。
+
+    llama.cpp 的 router 模式（--models-preset）同一时刻通常只留一个模型，
+    换个模型要把上一个卸载掉、新的加载进来（几秒到几十秒）。用户看到
+    「未加载」才不会以为出了故障。
+    """
+    url = str(s.get("api_url") or "").strip()
+    if not url:
+        return {}
+    try:
+        data = net.get_json(llm.models_url("openai", url), timeout=1.5)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not data:
+        return {}
+    out: dict[str, str] = {}
+    for m in (data.get("data") or []):
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "")
+        st = m.get("status")
+        if mid and isinstance(st, dict) and st.get("value"):
+            out[mid] = str(st["value"])
+    return out
+
+
+def refresh_catalog() -> None:
+    """把清单和方案画出来。不碰补录表单——用户可能正在那儿打字。"""
+    states = _model_states()
+    items = catalog.items(actions=MODEL_ACTS)
+    for row in items:
+        mid = str((row.get("params") or {}).get("id") or "")
+        state = states.get(mid, "")
+        if state == "loaded":
+            row["detail"] += " · 已加载"
+        elif state == "loading":
+            row["detail"] += " · 加载中"
+        elif state == "unloaded":
+            row["detail"] += " · 未加载（用到时会自动加载）"
+    cur = catalog.current()
+    note = f"{len(catalog.entries)} 个 · 当前 {cur or '未选'}"
+    if states and states.get(cur) == "unloaded":
+        note += " · 当前模型还没加载，第一次请求会自动加载它"
+    model_panel.set_items(items, note=note)
+    scheme_panel.set_items(
+        [{"label": n, "detail": f"{len(sc.entries)} 个 · 当前 {sc.selected or '未选'}",
+          "actions": SCHEME_ACTS, "params": {"name": n}}
+         for n, sc in sorted(catalog.schemes.items())],
+        note=f"{len(catalog.schemes)} 套",
+    )
+    # 方案下拉不在这儿动：动作里改完方案会重建选项，普通刷新别把用户选的那项冲掉
+    # 清单变了，折叠行摘要也跟着变
+    model.summary = _model_line()
+    model.bump()
+
+
+model_panel = st.list(
+    "models", title="模型清单", col="main", page="models",
+    empty="还没模型。点「测试连接」自动拉取，或在下面手工补一个。",
+    hint="接口列模型就自动拉进来；列不全的手填补上。改名和备注只给人看，请求里发的还是 id。",
+    actions=[
+        {"id": "models:detect", "label": "从接口拉取", "icon": "bi-arrow-repeat", "style": "outline sm"},
+        {"id": "models:sort", "label": "按名称排序", "icon": "bi-sort-alpha-down", "style": "ghost sm"},
+    ],
+)
+
+model_edit = st.form(
+    "model_edit", title="补录 / 改名", col="main", page="models",
+    hint="填模型 id 加一条；已有 id 则改它的显示名和备注。备注可以记 mmproj 配对。",
+    fields=[
+        {"key": "model_id", "label": "模型 id（请求里发的名字）",
+         "placeholder": "例如 qwen3vl:8b"},
+        {"key": "name", "label": "显示名（选填）", "placeholder": "例如 主力识图"},
+        {"key": "note", "label": "备注（选填）",
+         "placeholder": "例如 mmproj=mmproj-F16.gguf"},
+    ],
+    buttons=[
+        {"id": "model:save", "label": "保存", "icon": "bi-check2", "style": "outline sm"},
+    ],
+)
+
+scheme_panel = st.list(
+    "schemes", title="模型方案", col="main", page="models",
+    empty="还没方案。把当前清单存成一套，以后一键切回来。",
+    hint="同一接口下存几组不同模型。方案只记清单和选中项，不动接口地址。",
+)
+
+scheme_edit = st.form(
+    "scheme_edit", title="保存方案", col="main", page="models",
+    hint="起个名字存当前清单。名字不能重复；「重命名」把左边选中的方案改成新名字。",
+    fields=[
+        {"key": "scheme_name", "label": "方案名", "placeholder": "例如 识图组 / 纯文本组"},
+        {"type": "select", "key": "scheme_pick", "label": "已有方案", "value": "",
+         "options": [{"label": "（未选）", "value": ""}]},
+    ],
+    buttons=[
+        {"id": "scheme:save", "label": "保存当前清单", "icon": "bi-plus-lg", "style": "outline sm"},
+        {"id": "scheme:rename", "label": "重命名", "icon": "bi-pencil", "style": "ghost sm"},
+    ],
+)
+
+probe_view = st.html("probe", title="试跑结果", col="main", page="models")
+probe_view.visible = False
+
 # ---- 提示词 / 主题引导 ----
 prompt = st.form(
-    "prompt", title="提示词 / 主题引导", col="left",
+    "prompt", title="提示词 / 主题引导", col="main", page="prompt",
+    save=True,
     fields=[
         {"type": "textarea", "key": "theme_guide", "label": "主题引导（选填）",
          "value": s.get("theme_guide"),
@@ -370,31 +528,20 @@ prompt = st.form(
     ],
 )
 
-# ---- 运行控制（主区顶部）：按钮跨三块表单取值 ----
-run_form = st.form(
-    "run", title="运行", col="main", fields=[],
-    submit={"id": "recognize", "label": "开始识别", "kind": "job", "icon": "bi-play-fill",
-            "from": ["cfg", "model", "prompt"]},
-    buttons=[
-        {"id": "ctl:cancel", "control": "cancel", "label": "取消（做完这张就停）",
-         "icon": "bi-pause", "style": "warn sm"},
-        {"id": "ctl:hard", "control": "hard", "label": "强制停止",
-         "icon": "bi-stop-fill", "style": "danger sm"},
-    ],
-    hint="任务在服务端跑：刷新页面、关标签页都不影响，重新打开还能接上进度。",
-)
-
-prog = st.progress("progress", col="main", overall_label="总进度", current_label="当前图片")
-ledger = st.list("files", title="本批文件", col="main", empty="开始后，这里逐张出现处理结果")
-results = st.results("results", title="识别结果", col="main", empty="尚无结果")
-preview = st.html("preview", title="最终提示词", col="main")
+# ---- 工作台：进度与过程（开始 / 停止 / 强制停止在顶部的作业控制条上） ----
+prog = st.progress("progress", title="运行进度", col="main", page="home",
+                   overall_label="总进度", current_label="当前图片")
+ledger = st.list("files", title="本批文件", col="main", page="home", empty="开始后，这里逐张出现处理结果")
+results = st.results("results", title="识别结果", col="main", page="out", empty="尚无结果")
+preview = st.html("preview", title="最终提示词", col="main", page="prompt")
 preview.visible = False
 preview.bump()
 
 # ---- 合并成单文件 ----
 merge = st.form(
-    "merge", title="合并成单文件", col="left",
+    "merge", title="合并成单文件", col="main", page="merge",
     hint="把输出目录里的 .md/.txt 按顺序拼成一份，用于游记、讲义这类要通读的场景。",
+    save=True,
     fields=[
         {"key": "merge_name", "label": "输出文件名", "value": s.get("merge_name"),
          "hint": "{timestamp} 会换成 20261129_143000 这样的时间"},
@@ -411,16 +558,19 @@ merge = st.form(
             "from": ["cfg", "merge"]},
 )
 
-# ---- 侧栏放不下的部分收起来：高频的「目录与输出」常驻，其余折成一行 ----
+# ---- 折叠：设置项拆成独立导航项后就不用再靠折叠腾地方了 ----
+# 只剩「环境自检」还折着——它是工作台左栏那张小卡片，展开与否不影响别的。
 # 折叠状态由浏览器记着（按面板 id），所以这里给的 collapsed 只是首次的默认值。
 # 自检里一旦有 fail，前端会自己展开——折叠着报红等于没报。
 
 
 def _model_line() -> str:
-    """折叠后那一行摘要：模型名 · 接口主机。比整条 URL 好读得多。"""
+    """折叠后那一行摘要：格式 · 模型名 · 接口主机。比整条 URL 好读得多。"""
     name = Path(str(s.get("model_name") or "")).stem or "未选模型"
-    host = net.base_url(str(s.get("api_url"))).split("//")[-1].split("/")[0]
-    return f"{name} · {host}"
+    url = str(s.get("api_url") or "")
+    host = url.split("//")[-1].split("/")[0] if url else "未填地址"
+    label = llm.defaults(s.get("provider"))["label"]
+    return f"{label} · {name} · {host}"
 
 
 def _prompt_line() -> str:
@@ -431,14 +581,38 @@ def _prompt_line() -> str:
 
 
 checks.collapsible(collapsed=True)
-model.collapsible(collapsed=True, summary=_model_line())
-prompt.collapsible(collapsed=True, summary=_prompt_line())
-merge.collapsible(collapsed=True)
+
+
+@st.on_save
+def _after_save(changed: list[str], scope: str):
+    """设置存下去之后要补两件事。
+
+    - 摘要行跟着配置走，否则保存完还挂着旧的模型名；
+    - 输出目录重新放行——换了目录以后，结果卡片的下载链接才打得开。
+    """
+    st.paths.allow(s.get("output_dir"))
+    model.summary = _model_line()
+    prompt.summary = _prompt_line()
+    return None
+
+
+# 清单和配置互相补齐：首次运行把配置里的模型名收进清单；
+# 之后以清单里的 current 为准（上次手填的 id 可能被删了）。
+if not catalog.entries:
+    catalog.add(str(s.get("model_name") or ""), source=modelkit.MANUAL)
+    catalog.save(CATALOG_FILE)
+if catalog.current() and catalog.current() != s.get("model_name"):
+    s.set(model_name=catalog.current())
+    s.save()
+# 方案下拉跟着磁盘里的清单走
+scheme_edit.set_fields([
+    {"key": "scheme_name", "label": "方案名", "placeholder": "例如 识图组 / 纯文本组"},
+    {"type": "select", "key": "scheme_pick", "label": "已有方案", "value": "",
+     "options": [{"label": "（未选）", "value": ""}] + catalog.scheme_options()},
+])
+refresh_catalog()
 
 # ============================================================ 动作
-
-_svc = {"proc": None}
-
 
 def refresh_checks() -> list:
     items = checks.refresh()
@@ -447,27 +621,14 @@ def refresh_checks() -> list:
         st.view.badge("api", "模型未连接", "fail", "bi-plug")
         # 横幅说人话，原始报错留在自检那一行里
         notice.show(
-            "模型服务没连上",
-            f"接口 {net.base_url(str(s.get('api_url')))} 没有应答。点右边直接拉起本地服务，"
-            "或先运行 model-start.bat。",
+            "模型接口没连上",
+            f"{api_item.detail}。核对接口地址和 API Key，或确认模型服务已经启动。",
             tone="warn",
         )
     else:
         st.view.badge("api", f"就绪 · {s.get('model_name')}", "ok", "bi-cpu")
         notice.hide()
     return items
-
-
-def act_save(params: dict) -> dict:
-    changed = st.settings.absorb(params)
-    st.paths.allow(s.get("output_dir"))
-    # 折叠行上的摘要跟着配置走，否则保存完还挂着旧的模型名
-    model.summary = _model_line()
-    prompt.summary = _prompt_line()
-    if not changed:
-        return {"toast": {"text": "没有需要保存的改动", "tone": ""}}
-    shown = "、".join(changed[:3]) + ("…" if len(changed) > 3 else "")
-    return {"toast": {"text": f"已保存 {len(changed)} 项：{shown}", "tone": "ok"}}
 
 
 def act_open_out(params: dict) -> dict:
@@ -481,41 +642,225 @@ def act_open_out(params: dict) -> dict:
 
 
 def act_test_api(params: dict) -> dict:
-    url = params.get("api_url") or s.get("api_url")
-    base = net.base_url(str(url))
-    ok, detail = net.probe(base + "/models", timeout=4)
-    if not ok:
+    """测试连接。按当前接口格式发请求，鉴权失败不会被误报成「服务没起来」。"""
+    st.settings.absorb(params)            # 先同步界面上还没保存的 provider / key
+    key = str(params.get("provider") or s.get("provider") or "openai")
+    url = str(params.get("api_url") or s.get("api_url") or "")
+    api_key = str(params.get("api_key") or s.get("api_key") or "")
+    if not url:
+        return {"toast": {"text": "接口地址是空的", "tone": "fail"}}
+    try:
+        names, detail = llm.models(key, url, api_key=api_key, timeout=5)
+    except ValueError as exc:
         st.view.badge("api", "模型未连接", "fail", "bi-plug")
-        return {"toast": {"text": f"连不上 {base}：{detail}", "tone": "fail"}}
-    data = net.get_json(base + "/models", timeout=4) or {}
-    names = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-    hint = f" · 当前模型 {names[0]}" if names else ""
-    st.view.badge("api", f"就绪 · {names[0] if names else s.get('model_name')}", "ok", "bi-cpu")
+        return {"toast": {"text": str(exc), "tone": "fail"}}
+    # 连上了就顺手把模型清单填上——这是用户最想要的那一步，不必再点一次「从接口拉取」
+    added = 0
+    if names:
+        added, _ = catalog.merge(names)
+        catalog.save(CATALOG_FILE)
+        refresh_catalog()
+    hint = f" · 新增 {added} 个模型" if added else (" · 该端点不列模型" if not names else " · 清单已更新")
+    st.view.badge("api", f"就绪 · {catalog.current() or s.get('model_name')}", "ok", "bi-cpu")
     return {"toast": {"text": f"连上了（{detail}）{hint}", "tone": "ok"}}
 
 
-def act_service_start(params: dict) -> dict:
+def act_api_preset(params: dict) -> dict:
+    """把当前接口格式的默认地址填回表单，默认模型补进清单并选用。"""
+    key = str(params.get("provider") or s.get("provider") or "openai")
+    d = llm.defaults(key)
+    model.set_values(api_url=d["api_url"])
+    catalog.add(d["model"], select=True)
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": f"已填 {d['label']} 的默认地址，默认模型已放进清单并选用", "tone": "ok"}}
+
+
+# ---- 模型清单 ----
+
+def _sync_selected() -> None:
+    """清单里选中的 id 写回配置，任务才知道该用哪个。
+
+    model 表单已不再放模型名（改在清单里选），所以不用 set_values。
+    """
+    mid = catalog.current()
+    s.set(model_name=mid)
+    s.save()
+    refresh_catalog()
+
+
+def act_models_detect(params: dict) -> dict:
+    """连接成功后从接口拉模型。鉴权失败不算「没连上」，报清楚原因。"""
     st.settings.absorb(params)
-    args = proc.split_cmd(s.get("service_cmd"))
-    if not args:
-        return {"error": "「本地服务命令」是空的：把 model-start.bat 里那一行贴进来"}
-    if st.proc.alive(_svc["proc"]):
-        return {"toast": {"text": "服务已经在跑了", "tone": ""}}
-    p = st.proc.spawn(args, sink=st.view.log_line, name=Path(args[0]).name)
-    if p is None:
-        return {"error": f"启动失败：找不到命令 {args[0]}（llama-server 在 PATH 里吗？）"}
-    _svc["proc"] = p
-    st.view.log_line(f"[服务] 已启动 {args[0]}（pid {p.pid}），加载模型要等几秒")
-    return {"toast": {"text": "已启动，加载模型需要一点时间，看日志", "tone": "ok"}}
+    try:
+        names, detail = modelkit.detect(
+            str(s.get("provider") or "openai"),
+            str(s.get("api_url") or ""),
+            api_key=str(s.get("api_key") or ""),
+            timeout=5,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not names:
+        return {"toast": {"text": f"连上了（{detail}），但这个端点不列模型；用下面的「补录」手工加", "tone": ""}}
+    added, kept = catalog.merge(names)
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": f"拉到 {len(names)} 个模型：新增 {added}，已有 {kept}", "tone": "ok"}}
 
 
-def act_service_stop(params: dict) -> dict:
-    if not st.proc.alive(_svc["proc"]):
-        return {"toast": {"text": "没有由本程序启动的服务", "tone": ""}}
-    st.proc.kill(_svc["proc"])
-    _svc["proc"] = None
-    st.view.log_line("[服务] 已停止")
-    return {"toast": {"text": "已停止模型服务", "tone": ""}}
+def act_model_save(params: dict) -> dict:
+    """补录一条，或给已有条目改名字/备注。"""
+    mid = str(params.get("model_id") or "").strip()
+    if not mid:
+        return {"toast": {"text": "先填模型 id", "tone": "warn"}}
+    is_new = catalog.add(mid, name=str(params.get("name") or ""),
+                         note=str(params.get("note") or ""), select=True)
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": ("已补录并选用 " if is_new else "已更新 ") + mid, "tone": "ok"}}
+
+
+def act_model_edit(params: dict) -> dict:
+    """把某条的现有名字/备注填进补录表单，改完点「保存」写回。"""
+    mid = str(params.get("id") or "")
+    entry = catalog.find(mid)
+    if entry is None:
+        return {"error": f"清单里没有 {mid}"}
+    model_edit.set_values(model_id=entry.id, name=entry.name, note=entry.note)
+    return {"toast": {"text": "名字和备注已填到下面，改完点「保存」", "tone": ""}}
+
+
+def act_model_use(params: dict) -> dict:
+    mid = str(params.get("id") or "")
+    if not catalog.select(mid):
+        return {"error": f"清单里没有 {mid}"}
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": f"已选用 {catalog.find(mid).label}", "tone": "ok"}}
+
+
+def act_model_remove(params: dict) -> dict:
+    mid = str(params.get("id") or "")
+    if not catalog.remove(mid):
+        return {"error": f"清单里没有 {mid}"}
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": f"已删除 {mid}", "tone": "ok"}}
+
+
+def act_model_move(params: dict) -> dict:
+    mid = str(params.get("id") or "")
+    delta = int(params.get("delta") or 0)
+    if not catalog.move(mid, delta):
+        return {"toast": {"text": "已经在边界了", "tone": ""}}
+    catalog.save(CATALOG_FILE)
+    refresh_catalog()
+    return {"toast": {"text": "顺序已调整", "tone": "ok"}}
+
+
+def act_models_sort(params: dict) -> dict:
+    catalog.sort("name")
+    catalog.save(CATALOG_FILE)
+    refresh_catalog()
+    return {"toast": {"text": "已按名称排序", "tone": "ok"}}
+
+
+# ---- 方案 ----
+
+def _scheme_options() -> list[dict]:
+    return [{"label": "（未选）", "value": ""}] + catalog.scheme_options()
+
+
+def act_scheme_save(params: dict) -> dict:
+    name = str(params.get("scheme_name") or "").strip()
+    if not name:
+        return {"toast": {"text": "先给方案起个名字", "tone": "warn"}}
+    if not catalog.save_scheme(name, provider=str(s.get("provider") or ""),
+                               api_url=str(s.get("api_url") or "")):
+        return {"error": f"方案「{name}」已经存在，不能重名"}
+    catalog.save(CATALOG_FILE)
+    scheme_edit.set_fields([
+        {"key": "scheme_name", "label": "方案名", "placeholder": "例如 识图组 / 纯文本组"},
+        {"type": "select", "key": "scheme_pick", "label": "已有方案", "value": name,
+         "options": _scheme_options()},
+    ])
+    refresh_catalog()
+    return {"toast": {"text": f"已保存方案「{name}」（{len(catalog.entries)} 个模型）", "tone": "ok"}}
+
+
+def act_scheme_load(params: dict) -> dict:
+    name = str(params.get("name") or params.get("scheme_pick") or "").strip()
+    sc = catalog.schemes.get(name)
+    if sc is None:
+        return {"error": f"没有方案「{name}」"}
+    if not catalog.load_scheme(name):
+        return {"error": "方案载入失败"}
+    sc = catalog.schemes[name]
+    # 方案记下当时的接口，载入时提示差异，但不偷偷改地址
+    hint = ""
+    if sc.api_url and sc.api_url != str(s.get("api_url") or ""):
+        hint = " · 注意：这个方案保存时的接口地址与当前不同"
+    catalog.save(CATALOG_FILE)
+    _sync_selected()
+    return {"toast": {"text": f"已载入方案「{name}」 · 当前 {catalog.current() or '未选'}{hint}", "tone": "ok"}}
+
+
+def act_scheme_delete(params: dict) -> dict:
+    name = str(params.get("name") or params.get("scheme_pick") or "").strip()
+    if not catalog.delete_scheme(name):
+        return {"error": f"没有方案「{name}」"}
+    catalog.save(CATALOG_FILE)
+    scheme_edit.set_fields([
+        {"key": "scheme_name", "label": "方案名", "placeholder": "例如 识图组 / 纯文本组"},
+        {"type": "select", "key": "scheme_pick", "label": "已有方案", "value": "",
+         "options": _scheme_options()},
+    ])
+    refresh_catalog()
+    return {"toast": {"text": f"已删除方案「{name}」", "tone": "ok"}}
+
+
+def act_scheme_rename(params: dict) -> dict:
+    old = str(params.get("scheme_pick") or "").strip()
+    new = str(params.get("scheme_name") or "").strip()
+    if not old:
+        return {"toast": {"text": "先在「已有方案」里选一个", "tone": "warn"}}
+    if not catalog.rename_scheme(old, new):
+        return {"error": "新名字为空，或者已经有同名方案"}
+    catalog.save(CATALOG_FILE)
+    scheme_edit.set_fields([
+        {"key": "scheme_name", "label": "方案名", "placeholder": "例如 识图组 / 纯文本组"},
+        {"type": "select", "key": "scheme_pick", "label": "已有方案", "value": new,
+         "options": _scheme_options()},
+    ])
+    refresh_catalog()
+    return {"toast": {"text": f"已改名为「{new}」", "tone": "ok"}}
+
+
+def act_model_probe(params: dict) -> dict:
+    """按当前接口配置试跑一次。只读，不改任何业务数据。"""
+    mid = str(params.get("id") or catalog.current())
+    st.settings.absorb(params)
+    ok, text = modelkit.probe(
+        str(s.get("provider") or "openai"),
+        str(s.get("api_url") or ""),
+        mid,
+        api_key=str(s.get("api_key") or ""),
+        timeout=float(s.get("timeout_seconds") or 30),
+    )
+    label = catalog.find(mid).label if catalog.find(mid) else mid
+    body = (
+        '<div style="font-size:12px;line-height:1.7">'
+        f'<div class="chip {"ok" if ok else "fail"}">{"通了" if ok else "没通"}</div>'
+        f'<div style="margin:8px 0 4px;color:var(--ink-3)">{html.escape(label)} · {html.escape(mid)}</div>'
+        f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:var(--mono);'
+        f'font-size:11.5px;color:var(--ink-2)">{html.escape(text)}</pre></div>'
+    )
+    probe_view.set_html(body)
+    probe_view.visible = True
+    probe_view.bump()
+    return {"toast": {"text": ("试跑通了：" if ok else "试跑失败：") + text[:60],
+                      "tone": "ok" if ok else "fail"}}
 
 
 def act_prompt_apply(params: dict) -> dict:
@@ -551,11 +896,21 @@ def act_prompt_preview(params: dict) -> dict:
     return {"toast": {"text": "这就是实际发出去的内容（不含图片）", "tone": ""}}
 
 
-st.action("config:save", act_save)
 st.action("config:open_out", act_open_out)
 st.action("api:test", act_test_api)
-st.action("service:start", act_service_start)
-st.action("service:stop", act_service_stop)
+st.action("api:preset", act_api_preset)
+st.action("models:detect", act_models_detect)
+st.action("models:sort", act_models_sort)
+st.action("model:save", act_model_save)
+st.action("model:edit", act_model_edit)
+st.action("model:use", act_model_use)
+st.action("model:remove", act_model_remove)
+st.action("model:move", act_model_move)
+st.action("model:probe", act_model_probe)
+st.action("scheme:save", act_scheme_save)
+st.action("scheme:load", act_scheme_load)
+st.action("scheme:delete", act_scheme_delete)
+st.action("scheme:rename", act_scheme_rename)
 st.action("prompt:apply", act_prompt_apply)
 st.action("prompt:reset", act_prompt_reset)
 st.action("prompt:preview", act_prompt_preview)
@@ -571,33 +926,24 @@ st.action("checks:refresh", act_checks_refresh)
 # ============================================================ 任务
 
 def ask_model(image: Path, prompt_text: str, *, on_retry=None, cancel=None) -> str:
-    """问一次模型。不依赖 velluwork，去掉壳也能单独调。
+    """问一次模型。接口格式的细节全在 velluwork.llm 里，这里只负责准备图片和参数。
 
     on_retry 是个中性回调 (第几次, 异常)，由调用方决定要不要打日志；
     cancel 是 threading.Event，取消能力属于业务本身，不算壳的接口。
     """
-    payload = {
-        "model": s.get("model_name"),
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": prompt_text},
-            {"type": "image_url", "image_url": {
-                "url": "data:image/jpeg;base64," + encode_image(
-                    image, int(s.get("max_image_dimension")), int(s.get("jpeg_quality")))}},
-        ]}],
-        "max_tokens": 2048,
-        "temperature": 0.1,
-    }
-    data = net.post_json(
-        str(s.get("api_url")), payload,
+    return llm.chat(
+        str(s.get("provider") or "openai"),
+        str(s.get("api_url") or ""),
+        model=str(s.get("model_name") or ""),
+        prompt=prompt_text,
+        image_b64=encode_image(
+            image, int(s.get("max_image_dimension")), int(s.get("jpeg_quality"))),
+        api_key=str(s.get("api_key") or ""),
         timeout=float(s.get("timeout_seconds")),
         retries=int(s.get("max_retries")),
         cancel=cancel,
         on_retry=on_retry,
     )
-    try:
-        return str(data["choices"][0]["message"]["content"]).strip()
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError(f"响应里没有 choices[0].message.content：{str(data)[:180]}") from None
 
 
 @st.job("recognize", title="批量识别")
@@ -630,8 +976,9 @@ def job_recognize(emit, cancel, params):
 
     emit("log", f"开始：{total} 张 · {SORTS.get(str(s.get('sort_by')), '')} 排序 · "
                 f"{fmt.upper()} → {out_dir}")
-    emit("log", f"接口 {s.get('api_url')} · 模型 {s.get('model_name')} · "
-                f"提示词 {len(prompt_text)} 字" + ("（含主题引导）" if str(s.get("theme_guide") or "").strip() else ""))
+    emit("log", f"{llm.defaults(s.get('provider'))['label']} · {s.get('api_url')} · "
+                f"模型 {s.get('model_name')} · 提示词 {len(prompt_text)} 字"
+                + ("（含主题引导）" if str(s.get("theme_guide") or "").strip() else ""))
     ledger.set_items([], note=f"0/{total}")
     results.clear()          # 结果面板只反映这一批，不跟上一批混在一起
 

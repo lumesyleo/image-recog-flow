@@ -2,21 +2,39 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Studio</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233577d6'/%3E%3Cpath d='M9 21.5 16 9l7 12.5z' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="vendor/bootstrap-icons/bootstrap-icons.css">
 <link rel="stylesheet" href="studio.css">
 </head>
 <body>
-<div id="app" class="page">
-  <header class="topbar" id="topbar"></header>
-  <section class="full" id="fullTop"></section>
-  <div class="cols" id="cols" hidden>
-    <aside class="rail" id="rail"></aside>
-    <main class="main" id="main"></main>
+<div id="app" class="app">
+  <!-- 左侧：纵向导航。桌面端常驻，移动端变成抽屉 -->
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="side-head">
+      <div class="brand">
+        <div class="brand-mark" id="brandMark"><i class="bi bi-grid-1x2"></i></div>
+        <div class="brand-text">
+          <div class="brand-title" id="brandTitle">Studio</div>
+          <div class="brand-sub" id="brandSub"></div>
+        </div>
+      </div>
+      <button class="icon-btn side-close" id="navClose" type="button" aria-label="关闭导航">
+        <i class="bi bi-x-lg"></i>
+      </button>
+    </div>
+    <nav class="nav" id="nav" aria-label="功能导航"></nav>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
+  <div class="nav-scrim" id="navScrim" hidden></div>
+
+  <!-- 右侧：当前导航项的内容 -->
+  <div class="workspace">
+    <header class="topbar" id="topbar"></header>
+    <main class="content" id="content"></main>
   </div>
-  <section class="full" id="fullBottom"></section>
+
   <div class="toasts" id="toasts"></div>
   <div class="boot" id="boot">
     <i class="bi bi-hourglass-split"></i><span>连接本地服务…</span>

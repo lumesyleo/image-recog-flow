@@ -59,6 +59,26 @@ BOUNDS = {
     "hf_retries": (1, 20),
 }
 
+# 保存设置的动作 id。框架自己注册，宿主不用管——
+# 「每页一个保存」和「顶栏一个全局保存」都走它。
+SAVE_ACTION = "settings:save"
+
+
+def save_button(scope: str = "page", label: str = "保存设置",
+                action: str | None = None) -> dict:
+    """保存按钮的 spec。
+
+    `save: True` 是给前端看的标记：它知道这颗按钮存完之后要把对应的
+    「未保存」标记清掉。`scope` 说明存多大范围——"page" 只存这块表单，
+    "all" 把所有表单一起存。前端据此决定发来多少字段。
+
+    `action` 默认走框架的 `settings:save`；宿主的设置若存在自己的文件里
+    （比如项目原有的配置），可以把顶栏和每页保存一起指到自定义动作。
+    """
+    return {"id": action or SAVE_ACTION, "label": label, "icon": "bi-check2",
+            "style": "outline sm", "save": True, "scope": scope,
+            "params": {"scope": scope}}
+
 
 class Studio:
     def __init__(self, name: str, subtitle: str = "", icon: str = "bi-grid-1x2",
@@ -68,8 +88,13 @@ class Studio:
                  channels: list | None = None, verbose: bool = False,
                  settings_file: str = "app_settings.json",
                  settings_template: str | None = None,
-                 mirror_store=None) -> None:
+                 mirror_store=None, pages: list | None = None,
+                 global_save: bool = False, save_label: str = "保存全部设置",
+                 save_action: str | None = None) -> None:
         self.verbose = verbose
+        # 顶栏和每页保存共用的动作 id。宿主的设置若存在自己的文件里，
+        # 传进来指到自己的保存动作；默认还是框架的 settings:save。
+        self.save_action = save_action or SAVE_ACTION
         self.paths = Paths(root)
         self.app = {
             "name": name,
@@ -78,7 +103,19 @@ class Studio:
             "version": version,
             "badges": [],
         }
+        # 顶栏的全局保存：设置项拆到好几页以后，「保存」不能只长在某一页上。
+        # 有了它，用户在任何一页都能把全部设置存下来；每页再各自带一颗
+        # 「保存本页设置」（form(save=True) 生成），存哪页算哪页。
+        if global_save:
+            self.app["save"] = {"id": self.save_action, "label": save_label, "icon": "bi-check2"}
         self.view = View(self.app)
+        # 导航：界面左侧那一列入口，每一项对应右侧一块内容。
+        # 给「设置」这类改一次就能长期用的内容用——它们平时该收起来，
+        # 而不是跟每天都要看的东西挤在一列里。
+        # 每项 {"id","label","icon","group","disabled"}；不传就没有导航，行为跟以前一样。
+        # panel 的 page= 指定归属；"*" 表示横跨所有页（横幅）。
+        self.pages = [dict(p) for p in (pages or [])]
+        self.view.pages = self.pages
         # 日志 handler 要在这里就装上：配置阶段（按模板初始化、从旧配置迁移）本身
         # 就会写日志，等到 run() 再 setup，那几行会掉进「handler 还没挂」的空档里——
         # 排查时看着像「模板没生效」，其实只是没记下来。run() 里再调一次是幂等的。
@@ -87,6 +124,7 @@ class Studio:
         self._jobs: dict = {}
         self._finish_hooks: list = []
         self._env_hooks: list = []
+        self._save_hooks: list = []
         self._results_panels: list = []
         self.env_vars: dict = {}
         self.url = ""
@@ -108,6 +146,11 @@ class Studio:
 
         # 通用动作：界面上任何 path 字段都能直接调用
         self.action("open_path", self._act_open_path)
+        self.action("browse_path", self._act_browse_path)
+        self.action("make_dir", self._act_make_dir)
+        self.action("remove_dir", self._act_remove_dir)
+        # 保存设置：每页那颗和顶栏那颗都是它
+        self.action(SAVE_ACTION, self._act_save_settings)
 
     # ---------------------------------------------------------------- 基础设施
     @staticmethod
@@ -150,6 +193,16 @@ class Studio:
         self._env_hooks.append(fn)
         return fn
 
+    def on_save(self, fn):
+        """保存设置之后的回调。fn(changed: list[str], scope: str) -> dict | None。
+
+        设置存下去之后，宿主常有几件事要做：刷新折叠行的摘要、把新输出目录
+        加进允许访问的路径、重新探一次接口。返回值可以带 {"toast": ...}
+        把提示语换成宿主自己的说法。
+        """
+        self._save_hooks.append(fn)
+        return fn
+
     def set_env(self, **kw) -> None:
         self.env_vars.update(kw)
         self.apply_env()
@@ -185,37 +238,54 @@ class Studio:
         self.url = url
 
     # ---------------------------------------------------------------- 面板
-    def checks(self, pid: str = "checks", title: str = "环境自检", col: str = "left"):
+    def checks(self, pid: str = "checks", title: str = "环境自检", col: str = "left",
+               page: str = ""):
         """返回 envcheck.Checks：既是一块面板，也是检查项注册表。"""
         from .envcheck import Checks
-        return Checks(self, title=title, col=col, pid=pid)
+        return Checks(self, title=title, col=col, pid=pid, page=page)
 
     def form(self, pid: str, title: str = "", fields: list | None = None,
              submit: dict | None = None, buttons: list | None = None,
-             col: str = "main", hint: str = "") -> FormPanel:
+             col: str = "main", hint: str = "", page: str = "",
+             save: bool | str = False) -> FormPanel:
+        """一块表单。save=True 时自动加一颗「保存设置」，只存这一块表单的字段。
+
+        设置拆成好几页以后，每页都得能存自己的东西——否则用户在「提示词」页
+        改完，得跑到「目录与输出」页去点那颗只此一颗的保存键。
+        """
+        buttons = list(buttons or [])
+        if save:
+            label = save if isinstance(save, str) else "保存设置"
+            buttons.insert(0, save_button("page", label, self.save_action))
         p = FormPanel(self, pid, title=title, fields=fields, submit=submit,
-                      buttons=buttons, col=col, hint=hint)
+                      buttons=buttons, col=col, hint=hint, page=page)
+        if save:
+            # 标成「设置表」：前端据此决定它算不算未保存、要不要进全局保存。
+            # 临时表单（补录模型那种）不标，免得顶栏的保存按钮被无关改动点亮。
+            p.data["settings"] = True
         self.view.add_panel(p)
         return p
 
     def list(self, pid: str, title: str = "", items: list | None = None,
              actions: list | None = None, col: str = "left", empty: str = "暂无内容",
-             hint: str = "") -> ListPanel:
+             hint: str = "", page: str = "") -> ListPanel:
         p = ListPanel(self, pid, title=title, items=items, actions=actions,
-                      col=col, empty=empty, hint=hint)
+                      col=col, empty=empty, hint=hint, page=page)
         self.view.add_panel(p)
         return p
 
     def progress(self, pid: str = "progress", title: str = "", col: str = "main",
-                 overall_label: str = "总进度", current_label: str = "当前任务") -> ProgressPanel:
+                 overall_label: str = "总进度", current_label: str = "当前任务",
+                 page: str = "") -> ProgressPanel:
         p = ProgressPanel(self, pid, title=title, col=col,
-                          overall_label=overall_label, current_label=current_label)
+                          overall_label=overall_label, current_label=current_label,
+                          page=page)
         self.view.add_panel(p)
         return p
 
     def results(self, pid: str = "results", title: str = "结果", col: str = "main",
-                empty: str = "尚无结果") -> ResultsPanel:
-        p = ResultsPanel(self, pid, title=title, col=col, empty=empty)
+                empty: str = "尚无结果", page: str = "") -> ResultsPanel:
+        p = ResultsPanel(self, pid, title=title, col=col, empty=empty, page=page)
         self.view.add_panel(p)
         self._results_panels.append(p)
         return p
@@ -223,21 +293,21 @@ class Studio:
     def notice(self, pid: str = "notice", title: str = "", text: str = "",
                tone: str = "accent", icon: str = "bi-info-circle",
                actions: list | None = None, col: str = "full-top",
-               visible: bool = True) -> NoticePanel:
+               visible: bool = True, page: str = "") -> NoticePanel:
         p = NoticePanel(self, pid, title=title, text=text, tone=tone, icon=icon,
-                        actions=actions, col=col, visible=visible)
+                        actions=actions, col=col, visible=visible, page=page)
         self.view.add_panel(p)
         return p
 
     def html(self, pid: str, html: str = "", title: str = "", col: str = "main",
-             card: bool = True) -> HtmlPanel:
-        p = HtmlPanel(self, pid, html=html, card=card, title=title, col=col)
+             card: bool = True, page: str = "") -> HtmlPanel:
+        p = HtmlPanel(self, pid, html=html, card=card, title=title, col=col, page=page)
         self.view.add_panel(p)
         return p
 
     def console(self, pid: str = "console", title: str = "终端", col: str = "full",
                 prompt: str = ">", cwd=None, placeholder: str = "输入命令，回车执行",
-                hint: str = "") -> ConsolePanel:
+                hint: str = "", page: str = "") -> ConsolePanel:
         """终端面板：可编辑的命令行 + 输出。一个应用一个，重复调用返回同一个。
 
         给「本来就是一个命令行工具」的项目用：宿主把参数拼成命令塞进 `set_command()`，
@@ -248,10 +318,24 @@ class Studio:
         if existing is not None:
             return existing
         p = ConsolePanel(self, pid, title=title, col=col, prompt=prompt, cwd=cwd,
-                         placeholder=placeholder, hint=hint)
+                         placeholder=placeholder, hint=hint, page=page)
         self.view.add_panel(p)
         self.view.add_console(p)
         return p
+
+    # ---------------------------------------------------------------- 作业控制条
+    def jobbar(self, start: dict | None = None, page: str = "", hint: str = "") -> dict:
+        """作业控制条：开始 / 停止 / 强制停止。放在某一页顶部（默认第一页）。
+
+        「开始」是这条控制条唯一需要宿主指定的东西：跑哪个任务、跨哪些面板取值
+        （from，和表单里的按钮一个写法）。停止和强制停止走任务中心的两个接口，
+        状态（跑没跑、跑了多久、多久之前开始）也只有任务中心知道，所以这两颗按钮
+        由框架画，宿主不用管。
+        """
+        spec = {"page": page, "hint": hint, "start": dict(start or {})}
+        self.view.jobbar = spec
+        self.view.bump()
+        return spec
 
     # ---------------------------------------------------------------- 协议入口
     def state(self, since_v: int = -1, since_log: int = 0, since_c: int = 0) -> dict:
@@ -314,6 +398,10 @@ class Studio:
 
         fn = self._actions.get(rid)
         if fn is None:
+            # 兜底：id 实际是个作业（面板 actions 没写 kind:"job"，或旧宿主没迁移）。
+            # 按 job 启动，语义和 kind="job" 一致——作业本来就要独占运行。
+            if rid in self._jobs:
+                return self.run_request({"kind": "job", "id": rid, "params": params})
             return {"error": f"未注册的动作：{rid}"}
         try:
             res = fn(params)
@@ -326,6 +414,63 @@ class Studio:
             return {"ok": True, "toast": res}
         return {"ok": True, **res}
 
+    def _act_save_settings(self, params: dict) -> dict:
+        """保存设置：把界面上发来的值并进配置并落盘。
+
+        存多大范围由前端决定（它决定发多少字段过来）：每页那颗按钮只发
+        本页表单的字段，顶栏那颗把所有表单的字段一起发来。这里只管把
+        属于设置的项写下去——不认识的键（表单里的临时字段）自动忽略。
+        """
+        p = dict(params or {})
+        scope = str(p.pop("scope", "page") or "page")
+        changed = self.settings.absorb(p)
+        # 存完把面板里的声明值对齐到刚落盘的值。
+        # 不对齐的话：面板的字段值是建面板那一刻的快照，用户存过的新值没写回去；
+        # 等面板因为结构变化重建，输入框会拿旧值当种子——看着像"保存没生效"。
+        self._sync_setting_fields(p)
+        extra: dict = {}
+        for fn in self._save_hooks:
+            try:
+                res = fn(changed, scope)
+                if isinstance(res, dict):
+                    extra.update(res)
+            except Exception:  # noqa: BLE001
+                logmod.get("app").exception("保存后的回调失败")
+        if extra.get("toast"):
+            return {"toast": extra["toast"]}
+        if not changed:
+            return {"toast": {"text": "没有需要保存的改动", "tone": ""}}
+        word = "全部设置" if scope == "all" else "本页设置"
+        shown = "、".join(changed[:3]) + ("…" if len(changed) > 3 else "")
+        return {"toast": {"text": f"已保存{word} {len(changed)} 项：{shown}", "tone": "ok"}}
+
+    def _sync_setting_fields(self, params: dict) -> None:
+        """把刚存下的值写回各表单面板的字段声明。
+
+        只改**这次存过的那几个键**——别的字段用户可能正在改、还没存，
+        把它按旧值盖回去等于替用户做决定。
+        """
+        keys = [k for k in params if k in self.settings.defaults]
+        if not keys:
+            return
+        for panel in self.view.panels():
+            if getattr(panel, "type", "") != "form":
+                continue
+            touched = False
+            for f in panel.data.get("fields", []) or []:
+                k = f.get("key")
+                if k in keys:
+                    f["value"] = self.settings.get(k)
+                    touched = True
+                # 镜像字段：开关是另一个键（<key>_on），存的是开关那个键的值。
+                # 开关状态也要跟着更新，否则面板上那个开关停在旧位置。
+                sw = f.get("switch_key")
+                if sw and sw in keys:
+                    f["enabled"] = bool(self.settings.get(sw))
+                    touched = True
+            if touched:
+                panel.bump()
+
     def _act_open_path(self, params: dict) -> dict:
         raw = (params or {}).get("path") or self.paths.root
         try:
@@ -333,6 +478,54 @@ class Studio:
             return {"toast": {"text": "已在文件管理器中打开", "tone": "ok"}}
         except Exception as exc:  # noqa: BLE001
             return {"error": f"打不开：{exc}"}
+
+    def _act_browse_path(self, params: dict) -> dict:
+        """给「选择文件夹」按钮列一层目录。
+
+        不限制在 root 内——挑输出目录常常在项目外（移动硬盘、D:/输出），
+        跟 `open_path` 一个道理。读是只读的；但同一层里还给出
+        「当前目录能不能删」的判断，护栏在 files.removable 里。
+        """
+        p = params or {}
+        try:
+            return {"browse": files.browse(
+                p.get("path") or self.paths.root,
+                folders_only=bool(p.get("folders_only", True)),
+                protect=(self.paths.root,),
+            )}
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"读不到这个目录：{exc}"}
+
+    def _act_make_dir(self, params: dict) -> dict:
+        """在给定目录下新建一个子目录。名字只能是名字，校验在 files.make_dir。"""
+        p = params or {}
+        try:
+            path = files.make_dir(p.get("parent") or self.paths.root, p.get("name") or "")
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+        logmod.get("app").info("新建目录 %s", path)
+        return {"path": path, "toast": {"text": "已新建目录", "tone": "ok"}}
+
+    def _act_remove_dir(self, params: dict) -> dict:
+        """删目录。非空目录必须显式 recursive；护栏在 files.removable。
+
+        `dry_run` 只报情况不删——界面先问一句「这目录里有几项」，用户点了才算数。
+        """
+        p = params or {}
+        try:
+            res = files.remove_dir(p.get("path") or "",
+                                   recursive=bool(p.get("recursive")),
+                                   dry_run=bool(p.get("dry_run")),
+                                   protect=(self.paths.root,))
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+        if res.get("error"):
+            return res
+        if p.get("dry_run"):
+            return res
+        logmod.get("app").warning("删除目录 %s（%s 项）", res.get("removed"), res.get("items"))
+        res["toast"] = {"text": "目录已删除", "tone": "ok"}
+        return res
 
     def _log_name(self) -> str:
         """日志文件名用应用名，去掉空格——「批量图片 AI 识别」→ 批量图片-ai-识别。"""

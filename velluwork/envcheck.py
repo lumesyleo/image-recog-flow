@@ -102,12 +102,13 @@ def check_size(path: str | os.PathLike, label: str = "体积") -> tuple[str, str
 
 # ---------------------------------------------------------------- 模块
 class Checks:
-    def __init__(self, studio, title: str = "环境自检", col: str = "left", pid: str = "checks") -> None:
+    def __init__(self, studio, title: str = "环境自检", col: str = "left",
+                 pid: str = "checks", page: str = "") -> None:
         self.studio = studio
         self._specs: list[tuple[str, str, object, str, tuple | None]] = []
         self.panel = ChecksPanel(studio, pid, title=title, col=col, actions=[
             {"id": "checks:refresh", "label": "重新检测", "icon": "bi-arrow-clockwise", "style": "ghost"},
-        ])
+        ], page=page)
         studio.view.add_panel(self.panel)
         studio.action("checks:refresh", lambda params: (self.refresh(), {"toast": "已重新检测"})[1])
 

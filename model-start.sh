@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ===========================================================================
-#  model-start.sh —— 拉起本地 llama-server（model-start.bat 的 sh 版）
+#  model-start.sh —— 示例：拉起本地 llama-server（model-start.bat 的 sh 版）
+#  程序不会调用它。用远程 API 时整个脚本都用不上，删掉也没关系。
 #
 #  Windows（Git Bash / MSYS2）和 WSL 都能跑：脚本会自己判断要不要把
 #  "D:\Models\x.gguf" 换成 WSL 的 /mnt/d/Models/x.gguf。

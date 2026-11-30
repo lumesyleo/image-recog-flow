@@ -1,6 +1,7 @@
 @echo off
 rem ===========================================================================
-rem  model-start.bat  --  start the local llama-server (Qwen3VL) for the app.
+rem  model-start.bat  --  EXAMPLE only: start a local llama-server (Qwen3VL).
+rem  The app never calls this script. Skipping it is fine with a remote API.
 rem
 rem  Same defaults as model-start.sh. Override before running, e.g.
 rem      set PIC_PORT=8190 ^&^& model-start.bat
@@ -12,8 +13,8 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 title llama-server  (Qwen3VL-8B)
 
-if not defined PIC_MODEL  set "PIC_MODEL=D:\Models\model\Qwen3VL-8B-Instruct-Q4_K_M.gguf"
-if not defined PIC_MMPROJ set "PIC_MMPROJ=D:\Models\mmproj\mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+if not defined PIC_MODEL  set "PIC_MODEL=D:\LLMModels\model\Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+if not defined PIC_MMPROJ set "PIC_MMPROJ=D:\LLMModels\mmproj\mmproj-Qwen3VL-8B-Instruct-F16.gguf"
 if not defined PIC_HOST   set "PIC_HOST=0.0.0.0"
 if not defined PIC_PORT   set "PIC_PORT=8186"
 if not defined PIC_CTX    set "PIC_CTX=60000"
